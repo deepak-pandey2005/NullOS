@@ -429,7 +429,7 @@ pub fn execute_user_elf(name: &str, elf_bytes: &[u8]) -> Result<i32, &'static st
                 // [rsp + 24] = NULL (end of argv)
                 // [rsp + 32] = NULL (end of envp)
                 // [rsp + 40..] = auxv pairs (AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_ENTRY, AT_UID, AT_EUID, AT_GID, AT_EGID, AT_NULL)
-                let stack_base_offset = 4096 - 256;
+                let stack_base_offset = 4096 - 512;
                 let stack_u64 = top_frame_ptr.add(stack_base_offset) as *mut u64;
                 let mut idx = 0;
                 *stack_u64.add(idx) = 2; idx += 1; // argc = 2
@@ -492,7 +492,7 @@ pub fn execute_user_elf(name: &str, elf_bytes: &[u8]) -> Result<i32, &'static st
         loaded_elf.entry_point
     };
 
-    let user_stack_top = 0x7000_0000 + 16 * 4096 - 256;
+    let user_stack_top = 0x7000_0000 + 16 * 4096 - 512;
     super::syscall::set_current_pid(pid.0);
     PENDING_USER_ENTRY.store(entry_point, Ordering::SeqCst);
     PENDING_USER_STACK.store(user_stack_top, Ordering::SeqCst);

@@ -185,6 +185,22 @@ impl FileDescriptorTable {
         Err(FsError::NoSpace)
     }
 
+    /// Allocates the lowest available file descriptor index >= `min_fd` and duplicates `old_fd` into it.
+    pub fn dup_fd_min(&self, old_fd: i32, min_fd: i32) -> Result<i32, FsError> {
+        if old_fd < 0 || old_fd as usize >= MAX_FDS || min_fd < 0 || min_fd as usize >= MAX_FDS {
+            return Err(FsError::BadFileDescriptor);
+        }
+        let mut fds = self.fds.lock();
+        let desc = fds[old_fd as usize].clone().ok_or(FsError::BadFileDescriptor)?;
+        for i in (min_fd as usize)..MAX_FDS {
+            if fds[i].is_none() {
+                fds[i] = Some(desc);
+                return Ok(i as i32);
+            }
+        }
+        Err(FsError::NoSpace)
+    }
+
     /// Retrieves a cloned reference to the open file description at index `fd`.
     pub fn get(&self, fd: i32) -> Result<Arc<FileDescriptor>, FsError> {
         if fd < 0 || fd as usize >= MAX_FDS {

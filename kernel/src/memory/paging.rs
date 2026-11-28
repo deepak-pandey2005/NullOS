@@ -478,6 +478,36 @@ impl KernelPageTable {
         Ok(frame)
     }
 
+    /// Updates the page table flags for an already-mapped 4 KiB virtual page and flushes its TLB entry.
+    pub fn update_page_flags(&mut self, page: Page, flags: PageTableFlags) -> Result<(), &'static str> {
+        let vaddr = page.start_address();
+        let pml4_idx = ((vaddr.as_u64() >> 39) & 0x1FF) as usize;
+        let pdpt_idx = ((vaddr.as_u64() >> 30) & 0x1FF) as usize;
+        let pd_idx = ((vaddr.as_u64() >> 21) & 0x1FF) as usize;
+        let pt_idx = ((vaddr.as_u64() >> 12) & 0x1FF) as usize;
+
+        let pml4 = unsafe { self.pml4_mut() };
+        if !pml4[pml4_idx].is_present() {
+            return Err("Page not mapped (PML4 missing)");
+        }
+        let pdpt = unsafe { &*(pml4[pml4_idx].phys_addr().as_ptr::<PageTable>()) };
+        if !pdpt[pdpt_idx].is_present() || pdpt[pdpt_idx].is_huge() {
+            return Err("Page not mapped or huge (PDPT)");
+        }
+        let pd = unsafe { &*(pdpt[pdpt_idx].phys_addr().as_ptr::<PageTable>()) };
+        if !pd[pd_idx].is_present() || pd[pd_idx].is_huge() {
+            return Err("Page not mapped or huge (PD)");
+        }
+        let pt = unsafe { &mut *(pd[pd_idx].phys_addr().as_mut_ptr::<PageTable>()) };
+        if !pt[pt_idx].is_present() {
+            return Err("Page not mapped (PT missing)");
+        }
+        let frame = pt[pt_idx].frame().ok_or("Invalid frame")?;
+        pt[pt_idx].set_entry(frame, flags | PageTableFlags::PRESENT);
+        x86::tlb_flush(vaddr);
+        Ok(())
+    }
+
     /// Identity-maps a physical memory range 1:1 (`virt_addr == phys_addr`).
     pub fn identity_map_range(
         &mut self,
@@ -712,6 +742,18 @@ pub fn unmap_page(page: Page) -> Result<PhysFrame, &'static str> {
         kpt.unmap_page(page)
     } else {
         KernelPageTable::new(active_cr3).unmap_page(page)
+    }
+}
+
+/// Updates the flags of a mapped page in the currently active page table (CR3).
+pub fn update_page_flags(page: Page, flags: PageTableFlags) -> Result<(), &'static str> {
+    let (active_cr3, _) = x86::read_cr3();
+    let mut guard = KERNEL_PAGE_TABLE.lock();
+    let kpt = guard.as_mut().ok_or("Kernel page table not initialized")?;
+    if active_cr3 == kpt.pml4_frame() {
+        kpt.update_page_flags(page, flags)
+    } else {
+        KernelPageTable::new(active_cr3).update_page_flags(page, flags)
     }
 }
 

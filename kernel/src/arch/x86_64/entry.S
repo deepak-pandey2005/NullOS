@@ -136,12 +136,12 @@ _start:
     jmp 1b
 
 /*
- * Early Kernel Bootstrap Stack (2 MiB)
+ * Early Kernel Bootstrap Stack (512 KiB, kept below 0x400000 to avoid overlapping user ELF space)
  */
 .section .bss
 .align 16
 
 stack_bottom:
-    .skip 2097152
+    .skip 524288
 
 stack_top:

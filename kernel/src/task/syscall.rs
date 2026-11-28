@@ -347,9 +347,13 @@ fn syscall_dispatcher_inner(
             super::process::exit_process(cur_pid, code);
             super::exit();
         }
-        // Linux getpgrp (111)
-        111 => {
+        // Linux getpgrp (111) & getpgid (121)
+        111 | 121 => {
             1 // PGID 1
+        }
+        // Linux setpgid (109)
+        109 => {
+            0
         }
         // Linux rt_sigaction (13), rt_sigprocmask (14)
         13 | 14 => {
@@ -698,24 +702,57 @@ fn syscall_dispatcher_inner(
             }
         }
         SYS_MPROTECT => {
-            // Memory protection permissions (read/write/exec)
+            let addr = a1;
+            let len = a2 as usize;
+            let prot = a3;
+            if len == 0 {
+                return 0;
+            }
+            let start = addr & !0xFFF;
+            let end = (addr.saturating_add(len as u64).saturating_add(4095)) & !0xFFF;
+            if start < 0x0040_0000 || end > 0x0000_7FFF_FFFF_F000 {
+                return (-14i64) as u64; // -EFAULT
+            }
+            let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+            if (prot & PROT_WRITE) != 0 {
+                flags |= PageTableFlags::WRITABLE;
+            }
+            if (prot & PROT_EXEC) == 0 {
+                flags |= PageTableFlags::NO_EXECUTE;
+            }
+            let mut cur = start;
+            while cur < end {
+                let page = Page::containing_address(VirtAddr::new(cur));
+                let _ = crate::memory::paging::update_page_flags(page, flags);
+                cur += 4096;
+            }
             0
         }
         SYS_BRK => {
-            let req_brk = a1;
-            static CURRENT_BRK: AtomicU64 = AtomicU64::new(0x0000_7000_0000);
-            if req_brk == 0 {
-                CURRENT_BRK.load(Ordering::SeqCst)
-            } else {
-                CURRENT_BRK.store(req_brk, Ordering::SeqCst);
-                req_brk
-            }
+            let _req_brk = a1;
+            // Keep brk well below mmap (0x6000_0000) and user stack (0x7000_0000).
+            // Returning the unchanged brk causes musl malloc to fall back to mmap().
+            static CURRENT_BRK: AtomicU64 = AtomicU64::new(0x0000_1000_0000);
+            CURRENT_BRK.load(Ordering::SeqCst)
         }
         SYS_FCNTL => {
-            let _fd = a1 as i32;
+            let fd = a1 as i32;
             let cmd = a2 as u32;
             let arg = a3 as u32;
             match cmd {
+                0 | 1030 => { // F_DUPFD (0), F_DUPFD_CLOEXEC (1030)
+                    let cur_pid = current_pid();
+                    let proc_table = super::process::PROCESS_TABLE.lock();
+                    let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                    if let Some(proc) = proc {
+                        match proc.fd_table.dup_fd_min(fd, arg as i32) {
+                            Ok(new_fd) => new_fd as u64,
+                            Err(_) => (-9i64) as u64, // EBADF
+                        }
+                    } else {
+                        (-9i64) as u64
+                    }
+                }
                 1 => 0, // F_GETFD
                 2 => 0, // F_SETFD
                 3 => 2, // F_GETFL (O_RDWR)
@@ -1826,6 +1863,9 @@ pub fn run_user_mode_self_test() {
     // 1. Process Address Space Verification (M12)
     println!("[USER] Testing Process Address Space creation (PML4 cloning)...");
     let proc_address_space = crate::memory::AddressSpace::new().expect("Failed to create process address space");
+    unsafe {
+        proc_address_space.activate();
+    }
     println!(
         "[USER] Dedicated Process Address Space active at PML4 {:#x} (recursive PML4[511] + shared higher half).",
         proc_address_space.pml4_frame().start_address().as_u64()
@@ -1913,6 +1953,13 @@ pub fn run_user_mode_self_test() {
     }
 
     let _ = crate::memory::paging::unmap_page(fault_page);
+
+    // Restore baseline kernel PML4 before continuing kernel initialization
+    if let Some(k_frame) = crate::memory::paging::kernel_pml4_frame() {
+        unsafe {
+            crate::memory::paging::x86::write_cr3(k_frame);
+        }
+    }
 
     println!("[USER] User Mode Crash Handling verified: Faulting user thread was terminated cleanly while kernel remained intact!");
 
