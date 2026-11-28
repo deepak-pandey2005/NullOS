@@ -403,9 +403,10 @@ fn syscall_dispatcher_inner(
                     };
 
                     if let Some(b) = ch {
-                        // Echo input back to serial so user sees keystrokes
-                        unsafe {
-                            crate::drivers::serial::write_byte(b);
+                        if crate::fs::initramfs::console_echo_enabled() {
+                            unsafe {
+                                crate::drivers::serial::write_byte(b);
+                            }
                         }
                         unsafe {
                             *buf_ptr.add(read_bytes) = b;

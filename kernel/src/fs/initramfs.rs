@@ -227,6 +227,14 @@ impl ConsoleDevice {
     }
 }
 
+static CONSOLE_ECHO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+static CONSOLE_TERMIOS: crate::sync::Spinlock<Option<[u32; 15]>> = crate::sync::Spinlock::new(None);
+
+/// Returns whether terminal ECHO is currently enabled via termios.
+pub fn console_echo_enabled() -> bool {
+    CONSOLE_ECHO.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 impl Inode for ConsoleDevice {
     fn stat(&self) -> FileStat {
         FileStat {
@@ -255,8 +263,10 @@ impl Inode for ConsoleDevice {
             };
 
             if let Some(b) = ch {
-                unsafe {
-                    serial::write_byte(b);
+                if console_echo_enabled() {
+                    unsafe {
+                        serial::write_byte(b);
+                    }
                 }
                 buf[read_bytes] = b;
                 read_bytes += 1;
@@ -305,18 +315,33 @@ impl Inode for ConsoleDevice {
 
     fn ioctl(&self, cmd: u32, arg: usize) -> Result<i32, FsError> {
         match cmd {
-            // TCGETS (0x5401) / TCSETS (0x5402) / TCSETSW (0x5403) / TCSETSF (0x5404)
-            0x5401 | 0x5402 | 0x5403 | 0x5404 => {
+            // TCGETS (0x5401)
+            0x5401 => {
                 if arg != 0 && crate::security::validate_user_buffer(arg as *const u8, 60).is_ok() {
-                    // Populate standard termios: echo on, icanon on, 38400 baud
+                    let mut guard = CONSOLE_TERMIOS.lock();
+                    let termios = guard.get_or_insert_with(|| {
+                        let mut t = [0u32; 15];
+                        t[0] = 0o000400; // c_iflag: ICRNL
+                        t[1] = 0o000005; // c_oflag: OPOST | ONLCR
+                        t[2] = 0o000077; // c_cflag: B38400 | CS8
+                        t[3] = 0o000013; // c_lflag: ISIG (1) | ICANON (2) | ECHO (8)
+                        t
+                    });
                     unsafe {
-                        core::ptr::write_bytes(arg as *mut u8, 0, 60);
-                        let ptr = arg as *mut u32;
-                        *ptr = 0o000004; // c_iflag: ICRNL
-                        *ptr.add(1) = 0o000005; // c_oflag: OPOST | ONLCR
-                        *ptr.add(2) = 0o000017 | 0o000060; // c_cflag: B38400 | CS8
-                        *ptr.add(3) = 0o000012 | 0o000010; // c_lflag: ISIG | ICANON | ECHO
+                        core::ptr::copy_nonoverlapping(termios.as_ptr() as *const u8, arg as *mut u8, 60);
                     }
+                }
+                Ok(0)
+            }
+            // TCSETS (0x5402) / TCSETSW (0x5403) / TCSETSF (0x5404)
+            0x5402 | 0x5403 | 0x5404 => {
+                if arg != 0 && crate::security::validate_user_buffer(arg as *const u8, 60).is_ok() {
+                    let mut t = [0u32; 15];
+                    unsafe {
+                        core::ptr::copy_nonoverlapping(arg as *const u8, t.as_mut_ptr() as *mut u8, 60);
+                    }
+                    CONSOLE_ECHO.store((t[3] & 0o000010) != 0, core::sync::atomic::Ordering::Relaxed);
+                    *CONSOLE_TERMIOS.lock() = Some(t);
                 }
                 Ok(0)
             }
