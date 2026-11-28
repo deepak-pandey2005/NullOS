@@ -285,9 +285,13 @@ impl Inode for ConsoleDevice {
     }
 
     fn write_at(&self, _offset: usize, buf: &[u8]) -> Result<usize, FsError> {
-        for &byte in buf {
-            unsafe {
-                serial::write_byte(byte);
+        if let Ok(s) = core::str::from_utf8(buf) {
+            crate::print!("{}", s);
+        } else {
+            for &byte in buf {
+                unsafe {
+                    serial::write_byte(byte);
+                }
             }
         }
         Ok(buf.len())

@@ -294,6 +294,19 @@ fn linux_st_mode(st: &crate::fs::vfs::FileStat) -> u32 {
     type_bits | (st.mode & 0o7777)
 }
 
+unsafe fn write_linux_stat(buf: *mut u8, st: &crate::fs::vfs::FileStat) {
+    unsafe {
+        core::ptr::write_bytes(buf, 0, 144);
+        *(buf.add(0) as *mut u64) = 1; // st_dev
+        *(buf.add(8) as *mut u64) = st.inode_num; // st_ino
+        *(buf.add(16) as *mut u64) = 1; // st_nlink
+        *(buf.add(24) as *mut u32) = linux_st_mode(st); // st_mode
+        *(buf.add(48) as *mut i64) = st.size as i64; // st_size
+        *(buf.add(56) as *mut i64) = 4096; // st_blksize
+        *(buf.add(64) as *mut i64) = ((st.size + 511) / 512) as i64; // st_blocks
+    }
+}
+
 fn syscall_dispatcher_inner(
     num: u64,
     a1: u64,
@@ -494,6 +507,33 @@ fn syscall_dispatcher_inner(
             }
             written as u64
         }
+        // Linux openat (257)
+        257 => {
+            let path_ptr = a2 as *const u8;
+            let flags_bits = a3;
+            let path = match crate::security::copy_str_from_user(path_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64,
+            };
+            let flags = crate::fs::vfs::OpenFlags::from_bits(flags_bits);
+            match crate::fs::vfs::VFS.open(&path, flags) {
+                Ok(inode) => {
+                    let desc = alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new(inode, flags));
+                    let cur_pid = current_pid();
+                    let proc_table = super::process::PROCESS_TABLE.lock();
+                    let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                    if let Some(proc) = proc {
+                        match proc.fd_table.alloc_fd(desc) {
+                            Ok(fd) => fd as u64,
+                            Err(_) => (-24i64) as u64,
+                        }
+                    } else {
+                        (-9i64) as u64
+                    }
+                }
+                Err(_) => (-2i64) as u64,
+            }
+        }
         // Linux newfstatat (262)
         262 => {
             let path_ptr = a2 as *const u8;
@@ -509,16 +549,7 @@ fn syscall_dispatcher_inner(
             match crate::fs::vfs::VFS.resolve_path(resolved) {
                 Ok(inode) => {
                     let st = inode.stat();
-                    let mode = linux_st_mode(&st);
-                    unsafe {
-                        core::ptr::write_bytes(statbuf_ptr, 0, 144);
-                        *(statbuf_ptr.add(0) as *mut u64) = 1;
-                        *(statbuf_ptr.add(8) as *mut u64) = st.inode_num;
-                        *(statbuf_ptr.add(16) as *mut u64) = 1; // st_nlink
-                        *(statbuf_ptr.add(24) as *mut u32) = mode;
-                        *(statbuf_ptr.add(48) as *mut i64) = st.size as i64;
-                        *(statbuf_ptr.add(56) as *mut i64) = 4096;
-                    }
+                    unsafe { write_linux_stat(statbuf_ptr, &st); }
                     0
                 }
                 Err(_) => (-2i64) as u64,
@@ -538,16 +569,7 @@ fn syscall_dispatcher_inner(
             match crate::fs::vfs::VFS.resolve_path(&path) {
                 Ok(inode) => {
                     let st = inode.stat();
-                    let mode = linux_st_mode(&st);
-                    unsafe {
-                        core::ptr::write_bytes(statbuf_ptr, 0, 144);
-                        *(statbuf_ptr.add(0) as *mut u64) = 1;
-                        *(statbuf_ptr.add(8) as *mut u64) = st.inode_num;
-                        *(statbuf_ptr.add(16) as *mut u64) = 1;
-                        *(statbuf_ptr.add(24) as *mut u32) = mode;
-                        *(statbuf_ptr.add(48) as *mut i64) = st.size as i64;
-                        *(statbuf_ptr.add(56) as *mut i64) = 4096;
-                    }
+                    unsafe { write_linux_stat(statbuf_ptr, &st); }
                     0
                 }
                 Err(_) => (-2i64) as u64,
@@ -764,35 +786,23 @@ fn syscall_dispatcher_inner(
         }
         SYS_STAT => {
             let path_ptr = a1 as *const u8;
-            let stat_ptr = a2 as *mut StatBuffer;
-            if stat_ptr.is_null() || crate::security::validate_user_buffer(stat_ptr as *const u8, core::mem::size_of::<StatBuffer>()).is_err() {
-                return u64::MAX;
+            let stat_ptr = a2 as *mut u8;
+            if stat_ptr.is_null() || crate::security::validate_user_buffer(stat_ptr as *const u8, 144).is_err() {
+                return (-14i64) as u64;
             }
 
             let path = match crate::security::copy_str_from_user(path_ptr, 256) {
                 Ok(p) => p,
-                Err(_) => return u64::MAX,
+                Err(_) => return (-14i64) as u64,
             };
 
             match crate::fs::vfs::VFS.resolve_path(&path) {
                 Ok(inode) => {
                     let st = inode.stat();
-                    let mode = linux_st_mode(&st);
-                    unsafe {
-                        (*stat_ptr).st_dev = 0;
-                        (*stat_ptr).st_ino = st.inode_num;
-                        (*stat_ptr).st_mode = mode;
-                        (*stat_ptr).st_nlink = 1;
-                        (*stat_ptr).st_uid = 0;
-                        (*stat_ptr).st_gid = 0;
-                        (*stat_ptr).st_rdev = 0;
-                        (*stat_ptr).st_size = st.size as i64;
-                        (*stat_ptr).st_blksize = 512;
-                        (*stat_ptr).st_blocks = ((st.size + 511) / 512) as i64;
-                    }
+                    unsafe { write_linux_stat(stat_ptr, &st); }
                     0
                 }
-                Err(_) => u64::MAX,
+                Err(_) => (-2i64) as u64,
             }
         }
         SYS_EXIT => {
@@ -2137,8 +2147,12 @@ pub fn run_user_mode_self_test() {
 
     // 4. Spawn a thread to enter user mode (Ring 3)
     USER_DEMO_PASSED.store(false, Ordering::SeqCst);
-    let user_tid = super::spawn("user_process", user_thread_runner, 1);
-    super::scheduler::set_thread_cr3(user_tid, proc_address_space.pml4_frame().start_address().as_u64());
+    super::scheduler::spawn_with_cr3(
+        "user_process",
+        user_thread_runner,
+        1,
+        proc_address_space.pml4_frame().start_address().as_u64(),
+    );
 
     // Yield CPU to let the user mode process run and execute syscalls (SYS_WRITE, SYS_GETPID, SYS_YIELD, SYS_MMAP, SYS_EXIT)
     for _ in 0..10 {
@@ -2177,8 +2191,12 @@ pub fn run_user_mode_self_test() {
         );
     }
 
-    let fault_tid = super::spawn("fault_process", user_fault_runner, 1);
-    super::scheduler::set_thread_cr3(fault_tid, proc_address_space.pml4_frame().start_address().as_u64());
+    super::scheduler::spawn_with_cr3(
+        "fault_process",
+        user_fault_runner,
+        1,
+        proc_address_space.pml4_frame().start_address().as_u64(),
+    );
 
     // Yield to let fault_process run and trigger #PF
     for _ in 0..5 {

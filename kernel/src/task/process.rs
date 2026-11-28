@@ -515,8 +515,7 @@ pub fn execute_user_elf(name: &str, elf_bytes: &[u8]) -> Result<i32, &'static st
     PENDING_USER_CR3.store(cr3, Ordering::SeqCst);
 
     // Spawn execution thread to transition to Ring 3
-    let exec_tid = super::spawn(name, user_exec_runner, 1);
-    super::scheduler::set_thread_cr3(exec_tid, cr3);
+    super::scheduler::spawn_with_cr3(name, user_exec_runner, 1, cr3);
 
     // Wait for the user process to exit and harvest its exit status
     let (reaped_pid, exit_status) = waitpid(ProcessId::INIT, Some(pid))?;

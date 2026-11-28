@@ -171,6 +171,20 @@ pub fn set_current_process_context(pid: super::process::ProcessId, cr3: u64) {
     }
 }
 
+/// Spawns a kernel/runner thread with an explicit initial `cr3` before enqueuing it.
+pub fn spawn_with_cr3(name: &str, entry: fn(), priority: u8, cr3: u64) -> ThreadId {
+    let mut thread = Box::new(Thread::new(name, entry, priority));
+    thread.cr3 = cr3;
+    let id = thread.id;
+
+    if let Some(ref mut sched) = *SCHEDULER.lock() {
+        println!("[TASK] Spawned thread #{} \"{}\" (stack: 64 KiB)", id.0, thread.name);
+        sched.ready_queue.push_back(thread);
+    }
+
+    id
+}
+
 /// Sets `cr3` on a ready thread by `ThreadId` (used for spawned user-mode test/exec threads).
 pub fn set_thread_cr3(id: ThreadId, cr3: u64) {
     if let Some(ref mut sched) = *SCHEDULER.lock() {
