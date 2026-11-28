@@ -120,6 +120,8 @@ pub struct Thread {
     pub fs_base: u64,
     /// Process ID of parent process, if associated with a process.
     pub process_id: Option<super::process::ProcessId>,
+    /// Physical CR3 (PML4) address for this thread, or 0 to use kernel PML4.
+    pub cr3: u64,
     /// Whether this thread executes in Ring 3 user mode.
     pub is_user: bool,
     /// Exit status code returned upon termination.
@@ -217,6 +219,7 @@ impl Thread {
             sleep_until: 0,
             fs_base: 0,
             process_id: None,
+            cr3: 0,
             is_user: false,
             exit_code: None,
         }
@@ -269,6 +272,7 @@ impl Thread {
             sleep_until: 0,
             fs_base: tls_base,
             process_id: Some(process_id),
+            cr3: 0,
             is_user: true,
             exit_code: None,
         }
@@ -287,6 +291,7 @@ impl Thread {
             sleep_until: 0,
             fs_base: 0,
             process_id: Some(super::process::ProcessId::INIT),
+            cr3: 0,
             is_user: false,
             exit_code: None,
         }

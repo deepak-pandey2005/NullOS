@@ -62,10 +62,10 @@ pub const SYS_YIELD: u64 = 24;
 pub const SYS_GETPID: u64 = 39;
 /// Linux clone(2) thread spawn syscall number (56).
 pub const SYS_CLONE: u64 = 56;
-/// Thread termination syscall number (57).
-pub const SYS_THREAD_EXIT: u64 = 57;
-/// Thread join syscall number (58).
-pub const SYS_THREAD_JOIN: u64 = 58;
+/// Thread termination syscall number (310, moved from 57 to free Linux fork).
+pub const SYS_THREAD_EXIT: u64 = 310;
+/// Thread join syscall number (311, moved from 58 to free Linux vfork).
+pub const SYS_THREAD_JOIN: u64 = 311;
 /// POSIX exit(2) process exit syscall number (60).
 pub const SYS_EXIT: u64 = 60;
 /// POSIX waitpid(2) child reap syscall number (61).
@@ -284,6 +284,16 @@ pub extern "C" fn syscall_dispatcher(
     ret
 }
 
+fn linux_st_mode(st: &crate::fs::vfs::FileStat) -> u32 {
+    let type_bits = match st.file_type {
+        crate::fs::vfs::FileType::Directory => 0o040000,
+        crate::fs::vfs::FileType::File => 0o100000,
+        crate::fs::vfs::FileType::CharDevice => 0o020000,
+        _ => 0o100000,
+    };
+    type_bits | (st.mode & 0o7777)
+}
+
 fn syscall_dispatcher_inner(
     num: u64,
     a1: u64,
@@ -346,6 +356,202 @@ fn syscall_dispatcher_inner(
             let cur_pid = current_pid();
             super::process::exit_process(cur_pid, code);
             super::exit();
+        }
+        // Linux fork (57) & vfork (58)
+        57 | 58 => {
+            match super::process::fork_current_process() {
+                Ok(child_pid) => child_pid,
+                Err(errno) => errno as u64,
+            }
+        }
+        // Linux execve (59)
+        59 => {
+            let path_ptr = a1 as *const u8;
+            let argv_ptr = a2 as *const *const u8;
+            let envp_ptr = a3 as *const *const u8;
+            let path = match crate::security::copy_str_from_user(path_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64,
+            };
+            let mut argv = alloc::vec::Vec::new();
+            if !argv_ptr.is_null() {
+                for i in 0..64usize {
+                    let p_addr = unsafe { argv_ptr.add(i) };
+                    if crate::security::validate_user_buffer(p_addr as *const u8, 8).is_err() {
+                        break;
+                    }
+                    let arg_p = unsafe { *p_addr };
+                    if arg_p.is_null() {
+                        break;
+                    }
+                    if let Ok(s) = crate::security::copy_str_from_user(arg_p, 256) {
+                        argv.push(s);
+                    }
+                }
+            }
+            if argv.is_empty() {
+                argv.push(path.clone());
+            }
+            let mut envp = alloc::vec::Vec::new();
+            if !envp_ptr.is_null() {
+                for i in 0..64usize {
+                    let p_addr = unsafe { envp_ptr.add(i) };
+                    if crate::security::validate_user_buffer(p_addr as *const u8, 8).is_err() {
+                        break;
+                    }
+                    let env_p = unsafe { *p_addr };
+                    if env_p.is_null() {
+                        break;
+                    }
+                    if let Ok(s) = crate::security::copy_str_from_user(env_p, 256) {
+                        envp.push(s);
+                    }
+                }
+            }
+            match super::process::execve_current_process(&path, &argv, &envp) {
+                Ok(()) => 0,
+                Err(errno) => errno as u64,
+            }
+        }
+        // Linux dup (32)
+        32 => {
+            let old_fd = a1 as i32;
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            if let Some(proc) = proc {
+                match proc.fd_table.dup_fd_min(old_fd, 0) {
+                    Ok(new_fd) => new_fd as u64,
+                    Err(_) => (-9i64) as u64,
+                }
+            } else {
+                (-9i64) as u64
+            }
+        }
+        // Linux dup2 (33) & dup3 (292)
+        33 | 292 => {
+            let old_fd = a1 as i32;
+            let new_fd = a2 as i32;
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            if let Some(proc) = proc {
+                match proc.fd_table.dup2(old_fd, new_fd) {
+                    Ok(fd) => fd as u64,
+                    Err(_) => (-9i64) as u64,
+                }
+            } else {
+                (-9i64) as u64
+            }
+        }
+        // Linux getdents64 (217)
+        217 => {
+            let fd = a1 as i32;
+            let dirp = a2 as *mut u8;
+            let count = a3 as usize;
+            if dirp.is_null() || count < 24 || crate::security::validate_user_buffer(dirp, count).is_err() {
+                return (-22i64) as u64;
+            }
+            let cur_pid = current_pid();
+            let desc = {
+                let proc_table = super::process::PROCESS_TABLE.lock();
+                let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                match proc.and_then(|p| p.fd_table.get(fd).ok()) {
+                    Some(d) => d,
+                    None => return (-9i64) as u64,
+                }
+            };
+            let entries = match desc.inode.read_dir() {
+                Ok(e) => e,
+                Err(_) => return (-20i64) as u64, // -ENOTDIR
+            };
+            let mut cursor = desc.offset.lock();
+            let mut written = 0usize;
+            while *cursor < entries.len() {
+                let entry = &entries[*cursor];
+                let name_bytes = entry.name.as_bytes();
+                let reclen = (19 + name_bytes.len() + 1 + 7) & !7;
+                if written + reclen > count {
+                    break;
+                }
+                let d_type: u8 = match entry.file_type {
+                    crate::fs::vfs::FileType::Directory => 4,
+                    crate::fs::vfs::FileType::File => 8,
+                    crate::fs::vfs::FileType::CharDevice => 2,
+                    _ => 0,
+                };
+                unsafe {
+                    let rec = dirp.add(written);
+                    core::ptr::write_bytes(rec, 0, reclen);
+                    *(rec as *mut u64) = entry.inode_num;
+                    *(rec.add(8) as *mut i64) = (*cursor + 1) as i64;
+                    *(rec.add(16) as *mut u16) = reclen as u16;
+                    *rec.add(18) = d_type;
+                    core::ptr::copy_nonoverlapping(name_bytes.as_ptr(), rec.add(19), name_bytes.len());
+                }
+                written += reclen;
+                *cursor += 1;
+            }
+            written as u64
+        }
+        // Linux newfstatat (262)
+        262 => {
+            let path_ptr = a2 as *const u8;
+            let statbuf_ptr = a3 as *mut u8;
+            if statbuf_ptr.is_null() || crate::security::validate_user_buffer(statbuf_ptr, 144).is_err() {
+                return (-14i64) as u64;
+            }
+            let path = match crate::security::copy_str_from_user(path_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64,
+            };
+            let resolved = if path.is_empty() { "/" } else { path.as_str() };
+            match crate::fs::vfs::VFS.resolve_path(resolved) {
+                Ok(inode) => {
+                    let st = inode.stat();
+                    let mode = linux_st_mode(&st);
+                    unsafe {
+                        core::ptr::write_bytes(statbuf_ptr, 0, 144);
+                        *(statbuf_ptr.add(0) as *mut u64) = 1;
+                        *(statbuf_ptr.add(8) as *mut u64) = st.inode_num;
+                        *(statbuf_ptr.add(16) as *mut u64) = 1; // st_nlink
+                        *(statbuf_ptr.add(24) as *mut u32) = mode;
+                        *(statbuf_ptr.add(48) as *mut i64) = st.size as i64;
+                        *(statbuf_ptr.add(56) as *mut i64) = 4096;
+                    }
+                    0
+                }
+                Err(_) => (-2i64) as u64,
+            }
+        }
+        // Linux fcntl (72) / lstat (6) -> treat lstat like stat
+        6 => {
+            let path_ptr = a1 as *const u8;
+            let statbuf_ptr = a2 as *mut u8;
+            if statbuf_ptr.is_null() || crate::security::validate_user_buffer(statbuf_ptr, 144).is_err() {
+                return (-14i64) as u64;
+            }
+            let path = match crate::security::copy_str_from_user(path_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64,
+            };
+            match crate::fs::vfs::VFS.resolve_path(&path) {
+                Ok(inode) => {
+                    let st = inode.stat();
+                    let mode = linux_st_mode(&st);
+                    unsafe {
+                        core::ptr::write_bytes(statbuf_ptr, 0, 144);
+                        *(statbuf_ptr.add(0) as *mut u64) = 1;
+                        *(statbuf_ptr.add(8) as *mut u64) = st.inode_num;
+                        *(statbuf_ptr.add(16) as *mut u64) = 1;
+                        *(statbuf_ptr.add(24) as *mut u32) = mode;
+                        *(statbuf_ptr.add(48) as *mut i64) = st.size as i64;
+                        *(statbuf_ptr.add(56) as *mut i64) = 4096;
+                    }
+                    0
+                }
+                Err(_) => (-2i64) as u64,
+            }
         }
         // Linux getpgrp (111) & getpgid (121)
         111 | 121 => {
@@ -571,10 +777,11 @@ fn syscall_dispatcher_inner(
             match crate::fs::vfs::VFS.resolve_path(&path) {
                 Ok(inode) => {
                     let st = inode.stat();
+                    let mode = linux_st_mode(&st);
                     unsafe {
                         (*stat_ptr).st_dev = 0;
                         (*stat_ptr).st_ino = st.inode_num;
-                        (*stat_ptr).st_mode = st.mode;
+                        (*stat_ptr).st_mode = mode;
                         (*stat_ptr).st_nlink = 1;
                         (*stat_ptr).st_uid = 0;
                         (*stat_ptr).st_gid = 0;
@@ -609,25 +816,47 @@ fn syscall_dispatcher_inner(
             0
         }
         SYS_WAITPID => {
-            let target_pid = if a1 == 0 || a1 == u64::MAX {
+            let target_pid = if (a1 as i64) <= 0 {
                 None
             } else {
                 Some(super::process::ProcessId(a1))
             };
-            let parent_pid = super::process::ProcessId::INIT;
+            let options = a3 as u32;
+            let parent_pid = current_pid();
+            // WNOHANG = 1
+            if (options & 1) != 0 {
+                let has_zombie = {
+                    let table = super::process::PROCESS_TABLE.lock();
+                    if let Some(parent) = table.get(parent_pid) {
+                        parent.children.iter().any(|&cid| {
+                            target_pid.map_or(true, |t| t == cid)
+                                && matches!(table.get(cid).map(|c| c.state), Some(super::process::ProcessState::Zombie(_)))
+                        })
+                    } else {
+                        return (-10i64) as u64; // -ECHILD
+                    }
+                };
+                if !has_zombie {
+                    let has_children = super::process::PROCESS_TABLE
+                        .lock()
+                        .get(parent_pid)
+                        .map_or(false, |p| !p.children.is_empty());
+                    return if has_children { 0 } else { (-10i64) as u64 };
+                }
+            }
             match super::process::waitpid(parent_pid, target_pid) {
                 Ok((reaped_pid, exit_code)) => {
                     let status_ptr = a2 as *mut i32;
                     if !status_ptr.is_null() {
                         if crate::security::validate_user_buffer(status_ptr as *const u8, core::mem::size_of::<i32>()).is_ok() {
                             unsafe {
-                                *status_ptr = exit_code;
+                                *status_ptr = (exit_code & 0xff) << 8;
                             }
                         }
                     }
                     reaped_pid.as_u64()
                 }
-                Err(_) => u64::MAX,
+                Err(_) => (-10i64) as u64, // -ECHILD
             }
         }
         SYS_MMAP => {
@@ -686,12 +915,13 @@ fn syscall_dispatcher_inner(
             if let Some(proc) = proc {
                 if let Ok(file_desc) = proc.fd_table.get(fd) {
                     let st = file_desc.inode.stat();
+                    let mode = linux_st_mode(&st);
                     // Populate minimal POSIX/Linux stat struct
                     unsafe {
                         core::ptr::write_bytes(statbuf_ptr, 0, 64);
                         *(statbuf_ptr.add(0) as *mut u64) = 1; // st_dev
                         *(statbuf_ptr.add(8) as *mut u64) = st.inode_num; // st_ino
-                        *(statbuf_ptr.add(24) as *mut u32) = st.mode; // st_mode
+                        *(statbuf_ptr.add(24) as *mut u32) = mode; // st_mode
                         *(statbuf_ptr.add(48) as *mut u64) = st.size as u64; // st_size
                     }
                     0
@@ -1907,7 +2137,8 @@ pub fn run_user_mode_self_test() {
 
     // 4. Spawn a thread to enter user mode (Ring 3)
     USER_DEMO_PASSED.store(false, Ordering::SeqCst);
-    super::spawn("user_process", user_thread_runner, 1);
+    let user_tid = super::spawn("user_process", user_thread_runner, 1);
+    super::scheduler::set_thread_cr3(user_tid, proc_address_space.pml4_frame().start_address().as_u64());
 
     // Yield CPU to let the user mode process run and execute syscalls (SYS_WRITE, SYS_GETPID, SYS_YIELD, SYS_MMAP, SYS_EXIT)
     for _ in 0..10 {
@@ -1946,7 +2177,8 @@ pub fn run_user_mode_self_test() {
         );
     }
 
-    super::spawn("fault_process", user_fault_runner, 1);
+    let fault_tid = super::spawn("fault_process", user_fault_runner, 1);
+    super::scheduler::set_thread_cr3(fault_tid, proc_address_space.pml4_frame().start_address().as_u64());
 
     // Yield to let fault_process run and trigger #PF
     for _ in 0..5 {

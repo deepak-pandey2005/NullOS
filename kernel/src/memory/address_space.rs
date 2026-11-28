@@ -189,4 +189,63 @@ impl AddressSpace {
     pub fn page_table(&self) -> KernelPageTable {
         KernelPageTable::new(self.pml4_frame)
     }
+
+    /// Deep-clones all user-accessible 4 KiB pages into a brand new isolated [`AddressSpace`].
+    pub fn clone_user(&self) -> Result<Self, &'static str> {
+        let child = Self::new()?;
+        let mut child_kpt = child.page_table();
+
+        unsafe {
+            let parent_pml4 = &*(self.pml4_frame.start_address().as_ptr::<PageTable>());
+            if !parent_pml4[0].is_present() {
+                return Ok(child);
+            }
+            let parent_pdpt = &*(parent_pml4[0].phys_addr().as_ptr::<PageTable>());
+            for pdpt_idx in 0..512usize {
+                if !parent_pdpt[pdpt_idx].is_present()
+                    || parent_pdpt[pdpt_idx].is_huge()
+                    || !parent_pdpt[pdpt_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                {
+                    continue;
+                }
+                let parent_pd = &*(parent_pdpt[pdpt_idx].phys_addr().as_ptr::<PageTable>());
+                for pd_idx in 0..512usize {
+                    if !parent_pd[pd_idx].is_present()
+                        || parent_pd[pd_idx].is_huge()
+                        || !parent_pd[pd_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                    {
+                        continue;
+                    }
+                    let parent_pt = &*(parent_pd[pd_idx].phys_addr().as_ptr::<PageTable>());
+                    for pt_idx in 0..512usize {
+                        if !parent_pt[pt_idx].is_present()
+                            || !parent_pt[pt_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                        {
+                            continue;
+                        }
+                        let vaddr = ((pdpt_idx as u64) << 30)
+                            | ((pd_idx as u64) << 21)
+                            | ((pt_idx as u64) << 12);
+                        if vaddr < 0x0040_0000 {
+                            continue;
+                        }
+                        let src_phys = parent_pt[pt_idx].phys_addr();
+                        let dst_frame = super::alloc_frame().ok_or("Out of memory cloning user page")?;
+                        core::ptr::copy_nonoverlapping(
+                            src_phys.as_ptr::<u8>(),
+                            dst_frame.start_address().as_mut_ptr::<u8>(),
+                            PAGE_SIZE_4K as usize,
+                        );
+                        child_kpt.map_page(
+                            Page::containing_address(VirtAddr::new(vaddr)),
+                            dst_frame,
+                            parent_pt[pt_idx].flags(),
+                        )?;
+                    }
+                }
+            }
+        }
+
+        Ok(child)
+    }
 }

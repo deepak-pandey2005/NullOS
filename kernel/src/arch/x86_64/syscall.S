@@ -95,6 +95,31 @@ syscall_entry:
     sysretq
 
 /*
+ * Return trampoline for a newly forked child process.
+ * Expects the 15-register syscall frame on %rsp, returns 0 in %rax.
+ */
+.global fork_child_return
+.type fork_child_return, @function
+fork_child_return:
+    xor %rax, %rax
+    pop %rdi
+    pop %rsi
+    pop %rdx
+    pop %r8
+    pop %r9
+    pop %r10
+    pop %rbx
+    pop %rbp
+    pop %r12
+    pop %r13
+    pop %r14
+    pop %r15
+    pop %rcx
+    pop %r11
+    pop %rsp
+    sysretq
+
+/*
  * Switches CPU from Ring 0 to Ring 3 user mode via iretq.
  *
  * Prototype:

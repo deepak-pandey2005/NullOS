@@ -128,18 +128,114 @@ impl Drop for IrqRestoreGuard {
     }
 }
 
-/// Programs per-thread hardware state (`TSS.rsp0`, syscall stack pointer, and `IA32_FS_BASE`)
-/// for the incoming `next` thread before switching stacks.
+/// Programs per-thread hardware state (`TSS.rsp0`, syscall stack pointer, `IA32_FS_BASE`,
+/// process ID, and `CR3` address space) for the incoming `next` thread before switching stacks.
 #[inline]
 fn activate_thread_hardware_state(next: &Thread) {
     crate::arch::x86_64::gdt::set_tss_rsp0(next.stack.top());
     crate::arch::x86_64::syscall::set_kernel_rsp(next.stack.top());
+    if let Some(pid) = next.process_id {
+        super::syscall::set_current_pid(pid.0);
+    }
+    let target_cr3 = if next.cr3 != 0 {
+        next.cr3
+    } else {
+        crate::memory::paging::kernel_pml4_frame()
+            .map(|f| f.start_address().as_u64())
+            .unwrap_or(0)
+    };
+    if target_cr3 != 0 {
+        let (cur_cr3, _) = crate::memory::paging::x86::read_cr3();
+        if cur_cr3.start_address().as_u64() != target_cr3 {
+            let frame = crate::memory::PhysFrame::containing_address(crate::memory::PhysAddr::new(target_cr3));
+            unsafe {
+                crate::memory::paging::x86::write_cr3(frame);
+            }
+        }
+    }
     unsafe {
         crate::arch::x86_64::syscall::write_msr(
             crate::arch::x86_64::syscall::IA32_FS_BASE_MSR,
             next.fs_base,
         );
     }
+}
+
+/// Updates the current thread's `cr3` and `process_id`.
+pub fn set_current_process_context(pid: super::process::ProcessId, cr3: u64) {
+    if let Some(ref mut sched) = *SCHEDULER.lock() {
+        if let Some(cur) = sched.current.as_mut() {
+            cur.process_id = Some(pid);
+            cur.cr3 = cr3;
+        }
+    }
+}
+
+/// Sets `cr3` on a ready thread by `ThreadId` (used for spawned user-mode test/exec threads).
+pub fn set_thread_cr3(id: ThreadId, cr3: u64) {
+    if let Some(ref mut sched) = *SCHEDULER.lock() {
+        for t in sched.ready_queue.iter_mut() {
+            if t.id == id {
+                t.cr3 = cr3;
+                return;
+            }
+        }
+    }
+}
+
+/// Returns the current thread's `fs_base`.
+pub fn current_fs_base() -> u64 {
+    if let Some(ref mut sched) = *SCHEDULER.lock() {
+        if let Some(cur) = sched.current.as_ref() {
+            return cur.fs_base;
+        }
+    }
+    0
+}
+
+/// Spawns a forked child user thread with a cloned syscall frame and address space.
+pub fn spawn_forked(
+    name: &str,
+    pid: super::process::ProcessId,
+    cr3: u64,
+    fs_base: u64,
+    parent_syscall_frame: &[u64; 15],
+) -> ThreadId {
+    let mut t = Thread::new(name, || {}, 1);
+    t.process_id = Some(pid);
+    t.cr3 = cr3;
+    t.fs_base = fs_base;
+    t.is_user = true;
+
+    let mut sp = t.stack.top();
+    unsafe {
+        // Place the 15-register syscall frame at the top of the child's kernel stack
+        sp -= 15 * 8;
+        let frame_ptr = sp as *mut u64;
+        core::ptr::copy_nonoverlapping(parent_syscall_frame.as_ptr(), frame_ptr, 15);
+
+        let push = |sp: &mut u64, val: u64| {
+            *sp -= 8;
+            let ptr = *sp as *mut u64;
+            *ptr = val;
+        };
+
+        // switch_threads frame below the syscall frame (IF=0 until sysretq restores R11)
+        push(&mut sp, crate::arch::x86_64::syscall::fork_child_return as *const () as usize as u64);
+        push(&mut sp, 0x002); // RFLAGS with IF=0
+        push(&mut sp, 0);     // %r15
+        push(&mut sp, 0);     // %r14
+        push(&mut sp, 0);     // %r13
+        push(&mut sp, 0);     // %r12
+        push(&mut sp, 0);     // %rbx
+        push(&mut sp, 0);     // %rbp
+    }
+    t.rsp = sp;
+    let id = t.id;
+    if let Some(ref mut sched) = *SCHEDULER.lock() {
+        sched.ready_queue.push_back(alloc::boxed::Box::new(t));
+    }
+    id
 }
 
 /// Updates the current thread's Thread-Local Storage (`fs_base`) address.

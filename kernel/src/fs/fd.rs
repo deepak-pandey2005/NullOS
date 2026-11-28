@@ -201,6 +201,31 @@ impl FileDescriptorTable {
         Err(FsError::NoSpace)
     }
 
+    /// Duplicates `old_fd` onto `new_fd`, closing `new_fd` first if open.
+    pub fn dup2(&self, old_fd: i32, new_fd: i32) -> Result<i32, FsError> {
+        if old_fd < 0 || old_fd as usize >= MAX_FDS || new_fd < 0 || new_fd as usize >= MAX_FDS {
+            return Err(FsError::BadFileDescriptor);
+        }
+        let mut fds = self.fds.lock();
+        let desc = fds[old_fd as usize].clone().ok_or(FsError::BadFileDescriptor)?;
+        if old_fd != new_fd {
+            fds[new_fd as usize] = Some(desc);
+        }
+        Ok(new_fd)
+    }
+
+    /// Clones this file descriptor table for a forked child process.
+    pub fn clone_table(&self) -> Self {
+        let fds = self.fds.lock();
+        let mut cloned = Vec::with_capacity(MAX_FDS);
+        for slot in fds.iter() {
+            cloned.push(slot.clone());
+        }
+        Self {
+            fds: Spinlock::new(cloned),
+        }
+    }
+
     /// Retrieves a cloned reference to the open file description at index `fd`.
     pub fn get(&self, fd: i32) -> Result<Arc<FileDescriptor>, FsError> {
         if fd < 0 || fd as usize >= MAX_FDS {

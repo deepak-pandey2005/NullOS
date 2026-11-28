@@ -335,11 +335,22 @@ pub fn spawn_init_process(elf_bytes: &[u8]) -> Result<ProcessId, &'static str> {
 
 static PENDING_USER_ENTRY: AtomicU64 = AtomicU64::new(0);
 static PENDING_USER_STACK: AtomicU64 = AtomicU64::new(0);
+static PENDING_USER_PID: AtomicU64 = AtomicU64::new(0);
+static PENDING_USER_CR3: AtomicU64 = AtomicU64::new(0);
 
 fn user_exec_runner() {
     let entry_point = PENDING_USER_ENTRY.load(Ordering::SeqCst);
     let user_stack_top = PENDING_USER_STACK.load(Ordering::SeqCst);
-    let pid = super::syscall::current_pid();
+    let pid_raw = PENDING_USER_PID.load(Ordering::SeqCst);
+    let cr3 = PENDING_USER_CR3.load(Ordering::SeqCst);
+    let pid = if pid_raw != 0 { ProcessId(pid_raw) } else { super::syscall::current_pid() };
+    if cr3 != 0 {
+        super::scheduler::set_current_process_context(pid, cr3);
+        let frame = crate::memory::PhysFrame::containing_address(crate::memory::PhysAddr::new(cr3));
+        unsafe {
+            crate::memory::paging::x86::write_cr3(frame);
+        }
+    }
     println!("[EXEC] Process #{} transitioning to Ring 3 (RIP {:#x}, RSP {:#x})...",
         pid.0, entry_point, user_stack_top
     );
@@ -493,12 +504,19 @@ pub fn execute_user_elf(name: &str, elf_bytes: &[u8]) -> Result<i32, &'static st
     };
 
     let user_stack_top = 0x7000_0000 + 16 * 4096 - 512;
+    let cr3 = {
+        let table = PROCESS_TABLE.lock();
+        table.get(pid).map(|p| p.address_space.pml4_frame().start_address().as_u64()).unwrap_or(0)
+    };
     super::syscall::set_current_pid(pid.0);
     PENDING_USER_ENTRY.store(entry_point, Ordering::SeqCst);
     PENDING_USER_STACK.store(user_stack_top, Ordering::SeqCst);
+    PENDING_USER_PID.store(pid.0, Ordering::SeqCst);
+    PENDING_USER_CR3.store(cr3, Ordering::SeqCst);
 
     // Spawn execution thread to transition to Ring 3
-    super::spawn(name, user_exec_runner, 1);
+    let exec_tid = super::spawn(name, user_exec_runner, 1);
+    super::scheduler::set_thread_cr3(exec_tid, cr3);
 
     // Wait for the user process to exit and harvest its exit status
     let (reaped_pid, exit_status) = waitpid(ProcessId::INIT, Some(pid))?;
@@ -519,5 +537,202 @@ pub fn execute_user_elf(name: &str, elf_bytes: &[u8]) -> Result<i32, &'static st
 /// Returns the number of processes currently tracked in the process table.
 pub fn process_count() -> usize {
     PROCESS_TABLE.lock().count()
+}
+
+/// Forks the currently running user process, deep-cloning its user address space,
+/// file descriptor table, and syscall register context. Returns the child PID to the parent.
+pub fn fork_current_process() -> Result<u64, i64> {
+    let parent_pid = super::syscall::current_pid();
+    let kernel_rsp = crate::arch::x86_64::syscall::get_kernel_rsp();
+    if kernel_rsp == 0 {
+        return Err(-1);
+    }
+
+    // Read the 15-register syscall frame pushed at [kernel_rsp - 120 .. kernel_rsp]
+    let mut syscall_frame = [0u64; 15];
+    unsafe {
+        let frame_ptr = (kernel_rsp - 120) as *const u64;
+        core::ptr::copy_nonoverlapping(frame_ptr, syscall_frame.as_mut_ptr(), 15);
+    }
+    let parent_fs_base = super::scheduler::current_fs_base();
+
+    let (child_pid, child_cr3, child_name) = {
+        let mut table = PROCESS_TABLE.lock();
+        let (child_as, child_fds, child_name) = {
+            let parent = table.get(parent_pid).ok_or(-3i64)?;
+            let as_clone = parent.address_space.clone_user().map_err(|_| -12i64)?;
+            let fds_clone = parent.fd_table.clone_table();
+            (as_clone, fds_clone, parent.name.clone())
+        };
+
+        let child_pid = allocate_pid();
+        let child_cr3 = child_as.pml4_frame().start_address().as_u64();
+        let mut child = Process {
+            pid: child_pid,
+            parent_pid: Some(parent_pid),
+            name: child_name.clone(),
+            state: ProcessState::Ready,
+            address_space: child_as,
+            threads: Vec::new(),
+            children: Vec::new(),
+            fd_table: child_fds,
+            exit_code: None,
+        };
+        child.state = ProcessState::Running;
+        table.insert(child);
+        if let Some(parent) = table.get_mut(parent_pid) {
+            parent.children.push(child_pid);
+        }
+        (child_pid, child_cr3, child_name)
+    };
+
+    let tid = super::scheduler::spawn_forked(&child_name, child_pid, child_cr3, parent_fs_base, &syscall_frame);
+    if let Some(child) = PROCESS_TABLE.lock().get_mut(child_pid) {
+        child.threads.push(tid);
+    }
+
+    Ok(child_pid.0)
+}
+
+/// Replaces the current process image with the ELF executable at `path`,
+/// passing `argv` and `envp` on a fresh user stack, then transfers control to Ring 3.
+pub fn execve_current_process(
+    path: &str,
+    argv: &[String],
+    envp: &[String],
+) -> Result<(), i64> {
+    // Resolve ELF bytes (fall back to /bin/busybox for /bin/<applet> symlinks)
+    let inode = match crate::fs::vfs::VFS.resolve_path(path) {
+        Ok(i) => i,
+        Err(_) if path.starts_with("/bin/") || path.starts_with("/sbin/") || path.starts_with("/usr/bin/") => {
+            crate::fs::vfs::VFS.resolve_path("/bin/busybox").map_err(|_| -2i64)?
+        }
+        Err(_) => return Err(-2i64), // -ENOENT
+    };
+    let size = inode.stat().size;
+    if size == 0 {
+        return Err(-8i64); // -ENOEXEC
+    }
+    let mut elf_bytes = alloc::vec![0u8; size];
+    if inode.read_at(0, &mut elf_bytes).is_err() {
+        return Err(-5i64); // -EIO
+    }
+    if elf_bytes.len() < 4 || &elf_bytes[0..4] != b"\x7fELF" {
+        return Err(-8i64); // -ENOEXEC
+    }
+
+    let pid = super::syscall::current_pid();
+    let new_as = AddressSpace::new().map_err(|_| -12i64)?;
+    let new_cr3 = new_as.pml4_frame().start_address().as_u64();
+
+    // Switch to the new address space and update current thread's CR3
+    unsafe {
+        new_as.activate();
+    }
+    super::scheduler::set_current_process_context(pid, new_cr3);
+
+    {
+        let mut table = PROCESS_TABLE.lock();
+        if let Some(proc) = table.get_mut(pid) {
+            proc.address_space = new_as;
+            if let Some(arg0) = argv.first() {
+                proc.name = arg0.clone();
+            }
+        }
+    }
+
+    let loaded_elf = super::elf::load_user_elf(&elf_bytes).map_err(|_| -8i64)?;
+
+    // Map fresh 64 KiB user stack at 0x7000_0000 .. 0x7001_0000
+    const USER_STACK_PAGES: u64 = 16;
+    let mut top_frame_ptr: *mut u8 = core::ptr::null_mut();
+    for i in 0..USER_STACK_PAGES {
+        let user_stack_vaddr = crate::memory::VirtAddr::new(0x7000_0000 + i * 4096);
+        let stack_page = crate::memory::Page::containing_address(user_stack_vaddr);
+        let stack_frame = crate::memory::alloc_frame().ok_or(-12i64)?;
+        crate::memory::paging::map_page(
+            stack_page,
+            stack_frame,
+            crate::memory::PageTableFlags::PRESENT
+                | crate::memory::PageTableFlags::WRITABLE
+                | crate::memory::PageTableFlags::USER_ACCESSIBLE
+                | crate::memory::PageTableFlags::NO_EXECUTE,
+        )
+        .map_err(|_| -12i64)?;
+        unsafe {
+            core::ptr::write_bytes(stack_frame.start_address().as_mut_ptr::<u8>(), 0, 4096);
+        }
+        if i == USER_STACK_PAGES - 1 {
+            top_frame_ptr = stack_frame.start_address().as_mut_ptr::<u8>();
+        }
+    }
+
+    // Build SysV AMD64 initial stack (strings at top of page, pointers/auxv below)
+    let mut str_cursor: usize = 4096;
+    let mut argv_vaddrs = Vec::with_capacity(argv.len());
+    let mut envp_vaddrs = Vec::with_capacity(envp.len());
+    let page_vaddr_base: usize = 0x7000_0000 + 15 * 4096;
+
+    unsafe {
+        // 16 bytes for AT_RANDOM
+        str_cursor -= 16;
+        let random_vaddr = page_vaddr_base + str_cursor;
+
+        for a in argv.iter() {
+            let bytes = a.as_bytes();
+            let need = bytes.len() + 1;
+            if str_cursor < need + 512 {
+                break;
+            }
+            str_cursor -= need;
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), top_frame_ptr.add(str_cursor), bytes.len());
+            *top_frame_ptr.add(str_cursor + bytes.len()) = 0;
+            argv_vaddrs.push((page_vaddr_base + str_cursor) as u64);
+        }
+        for e in envp.iter() {
+            let bytes = e.as_bytes();
+            let need = bytes.len() + 1;
+            if str_cursor < need + 512 {
+                break;
+            }
+            str_cursor -= need;
+            core::ptr::copy_nonoverlapping(bytes.as_ptr(), top_frame_ptr.add(str_cursor), bytes.len());
+            *top_frame_ptr.add(str_cursor + bytes.len()) = 0;
+            envp_vaddrs.push((page_vaddr_base + str_cursor) as u64);
+        }
+
+        let u64_count = 1 + argv_vaddrs.len() + 1 + envp_vaddrs.len() + 1 + 22;
+        let frame_bytes = ((u64_count * 8) + 15) & !15;
+        let stack_offset = (str_cursor - frame_bytes) & !15;
+        let stack_u64 = top_frame_ptr.add(stack_offset) as *mut u64;
+        let mut idx = 0;
+
+        *stack_u64.add(idx) = argv_vaddrs.len() as u64; idx += 1;
+        for v in &argv_vaddrs {
+            *stack_u64.add(idx) = *v; idx += 1;
+        }
+        *stack_u64.add(idx) = 0; idx += 1;
+        for v in &envp_vaddrs {
+            *stack_u64.add(idx) = *v; idx += 1;
+        }
+        *stack_u64.add(idx) = 0; idx += 1;
+
+        // Auxv
+        *stack_u64.add(idx) = 3; idx += 1; *stack_u64.add(idx) = 0x400040; idx += 1;
+        *stack_u64.add(idx) = 4; idx += 1; *stack_u64.add(idx) = 56; idx += 1;
+        *stack_u64.add(idx) = 5; idx += 1; *stack_u64.add(idx) = 8; idx += 1;
+        *stack_u64.add(idx) = 6; idx += 1; *stack_u64.add(idx) = 4096; idx += 1;
+        *stack_u64.add(idx) = 9; idx += 1; *stack_u64.add(idx) = loaded_elf.entry_point; idx += 1;
+        *stack_u64.add(idx) = 11; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
+        *stack_u64.add(idx) = 12; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
+        *stack_u64.add(idx) = 13; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
+        *stack_u64.add(idx) = 14; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
+        *stack_u64.add(idx) = 23; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
+        *stack_u64.add(idx) = 25; idx += 1; *stack_u64.add(idx) = random_vaddr as u64; idx += 1;
+        *stack_u64.add(idx) = 0; idx += 1; *stack_u64.add(idx) = 0;
+
+        let user_stack_top = (page_vaddr_base + stack_offset) as u64;
+        crate::arch::x86_64::syscall::enter_user_mode(loaded_elf.entry_point, user_stack_top);
+    }
 }
 

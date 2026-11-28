@@ -105,10 +105,10 @@
 #define SYS_CLONE           56
 
 /** Terminate the calling thread with an exit status (`retval`). */
-#define SYS_THREAD_EXIT     57
+#define SYS_THREAD_EXIT     310
 
 /** Wait for a specific thread to terminate and retrieve status (`tid`, `status`). */
-#define SYS_THREAD_JOIN     58
+#define SYS_THREAD_JOIN     311
 
 /** Terminate the calling process with exit status (`status`). */
 #define SYS_EXIT            60

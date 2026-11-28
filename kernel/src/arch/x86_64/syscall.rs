@@ -44,6 +44,9 @@ unsafe extern "C" {
     /// Transitions a new user thread into Ring 3, placing initial argument in `%rdi`.
     pub fn enter_user_mode_thread(entry_point: u64, user_stack_top: u64, arg: u64) -> !;
 
+    /// Forked child return trampoline in `syscall.S`.
+    pub fn fork_child_return();
+
     /// Test payload markers used by kernel user-mode self tests.
     pub fn user_test_program_start();
     pub fn user_test_program_end();
@@ -63,6 +66,12 @@ pub fn set_kernel_rsp(rsp: u64) {
     unsafe {
         current_kernel_rsp = rsp;
     }
+}
+
+/// Returns the active thread's dedicated kernel stack top pointer.
+#[inline]
+pub fn get_kernel_rsp() -> u64 {
+    unsafe { current_kernel_rsp }
 }
 
 /// Reads a 64-bit Model-Specific Register (MSR) via `rdmsr`.
