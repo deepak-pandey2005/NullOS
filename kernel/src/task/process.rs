@@ -634,10 +634,30 @@ pub fn execve_current_process(
     argv: &[String],
     envp: &[String],
 ) -> Result<(), i64> {
+    let pid = super::syscall::current_pid();
+    let resolved_path = if path.starts_with('/') {
+        crate::fs::vfs::clean_path(path)
+    } else {
+        let base = {
+            let table = PROCESS_TABLE.lock();
+            table
+                .get(pid)
+                .or_else(|| table.get(ProcessId::INIT))
+                .map(|p| p.cwd.clone())
+                .unwrap_or_else(|| String::from("/"))
+        };
+        let combined = if base == "/" {
+            alloc::format!("/{}", path)
+        } else {
+            alloc::format!("{}/{}", base, path)
+        };
+        crate::fs::vfs::clean_path(&combined)
+    };
+
     // Resolve ELF bytes (fall back to /bin/busybox for /bin/<applet> symlinks)
-    let inode = match crate::fs::vfs::VFS.resolve_path(path) {
+    let inode = match crate::fs::vfs::VFS.resolve_path(&resolved_path) {
         Ok(i) => i,
-        Err(_) if path.starts_with("/bin/") || path.starts_with("/sbin/") || path.starts_with("/usr/bin/") => {
+        Err(_) if resolved_path.starts_with("/bin/") || resolved_path.starts_with("/sbin/") || resolved_path.starts_with("/usr/bin/") => {
             crate::fs::vfs::VFS.resolve_path("/bin/busybox").map_err(|_| -2i64)?
         }
         Err(_) => return Err(-2i64), // -ENOENT
@@ -655,7 +675,6 @@ pub fn execve_current_process(
     }
     super::elf::validate_user_elf_headers(&elf_bytes).map_err(|_| -8i64)?;
 
-    let pid = super::syscall::current_pid();
     let (old_cr3_frame, _) = crate::memory::paging::x86::read_cr3();
     let new_as = AddressSpace::new().map_err(|_| -12i64)?;
     let new_cr3 = new_as.pml4_frame().start_address().as_u64();

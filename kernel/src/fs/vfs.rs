@@ -264,6 +264,11 @@ pub trait Inode: Send + Sync {
         Err(FsError::Unsupported)
     }
 
+    /// Renames/moves a child entry `old_name` in `self` to `new_name` in `new_parent`.
+    fn rename(&self, _old_name: &str, _new_parent: &Arc<dyn Inode>, _new_name: &str) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
+
     /// Provides dynamic type inspection and downcasting for specialized inode types.
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         None

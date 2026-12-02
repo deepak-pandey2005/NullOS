@@ -540,6 +540,53 @@ impl KernelPageTable {
         Ok(frame)
     }
 
+    /// Unmaps a user-owned 4 KiB virtual page if all page table levels are present, non-huge,
+    /// and have `USER_ACCESSIBLE` set, returning its physical frame and previous flags.
+    pub fn unmap_user_page(&mut self, page: Page) -> Option<(PhysFrame, PageTableFlags)> {
+        let vaddr = page.start_address();
+        let pml4_idx = ((vaddr.as_u64() >> 39) & 0x1FF) as usize;
+        let pdpt_idx = ((vaddr.as_u64() >> 30) & 0x1FF) as usize;
+        let pd_idx = ((vaddr.as_u64() >> 21) & 0x1FF) as usize;
+        let pt_idx = ((vaddr.as_u64() >> 12) & 0x1FF) as usize;
+
+        let pml4 = unsafe { self.pml4_mut() };
+        if !pml4[pml4_idx].is_present()
+            || pml4[pml4_idx].is_huge()
+            || !pml4[pml4_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+        {
+            return None;
+        }
+
+        let pdpt = unsafe { &mut *(pml4[pml4_idx].phys_addr().as_mut_ptr::<PageTable>()) };
+        if !pdpt[pdpt_idx].is_present()
+            || pdpt[pdpt_idx].is_huge()
+            || !pdpt[pdpt_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+        {
+            return None;
+        }
+
+        let pd = unsafe { &mut *(pdpt[pdpt_idx].phys_addr().as_mut_ptr::<PageTable>()) };
+        if !pd[pd_idx].is_present()
+            || pd[pd_idx].is_huge()
+            || !pd[pd_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+        {
+            return None;
+        }
+
+        let pt = unsafe { &mut *(pd[pd_idx].phys_addr().as_mut_ptr::<PageTable>()) };
+        let entry = &mut pt[pt_idx];
+        if !entry.is_present() || !entry.flags().contains(PageTableFlags::USER_ACCESSIBLE) {
+            return None;
+        }
+
+        let flags = entry.flags();
+        let frame = entry.frame()?;
+        entry.clear();
+        x86::tlb_flush(vaddr);
+
+        Some((frame, flags))
+    }
+
     /// Updates the page table flags for an already-mapped 4 KiB virtual page and flushes its TLB entry.
     pub fn update_page_flags(&mut self, page: Page, flags: PageTableFlags) -> Result<(), &'static str> {
         let vaddr = page.start_address();
@@ -762,6 +809,46 @@ pub fn init(boot_info: &'static BootInfo) {
     println!("[PAGING] 4-level x86_64 Virtual Memory Paging active.");
 }
 
+/// Temporarily activates the baseline kernel PML4 so 1:1 physical page-table accesses
+/// never collide with user virtual mappings, restoring the caller's CR3 on drop.
+/// Must be called with interrupts disabled (e.g., while holding a `Spinlock`).
+pub struct KernelCr3Guard {
+    prev_cr3: PhysFrame,
+    switched: bool,
+}
+
+impl KernelCr3Guard {
+    #[inline]
+    pub fn enter(kernel_pml4: PhysFrame) -> Self {
+        let (prev_cr3, _) = x86::read_cr3();
+        if prev_cr3 != kernel_pml4 {
+            unsafe {
+                x86::write_cr3(kernel_pml4);
+            }
+            Self {
+                prev_cr3,
+                switched: true,
+            }
+        } else {
+            Self {
+                prev_cr3,
+                switched: false,
+            }
+        }
+    }
+}
+
+impl Drop for KernelCr3Guard {
+    #[inline]
+    fn drop(&mut self) {
+        if self.switched {
+            unsafe {
+                x86::write_cr3(self.prev_cr3);
+            }
+        }
+    }
+}
+
 /// Translates a virtual address into its physical address using the currently active page table (CR3).
 pub fn translate_addr(vaddr: VirtAddr) -> Option<PhysAddr> {
     let (active_cr3, _) = x86::read_cr3();
@@ -770,6 +857,7 @@ pub fn translate_addr(vaddr: VirtAddr) -> Option<PhysAddr> {
     if active_cr3 == kpt.pml4_frame() {
         kpt.translate_addr(vaddr)
     } else {
+        let _cr3_guard = KernelCr3Guard::enter(kpt.pml4_frame());
         KernelPageTable::new(active_cr3).translate_addr(vaddr)
     }
 }
@@ -782,6 +870,7 @@ pub fn map_page(page: Page, frame: PhysFrame, flags: PageTableFlags) -> Result<(
     if active_cr3 == kpt.pml4_frame() {
         kpt.map_page(page, frame, flags)
     } else {
+        let _cr3_guard = KernelCr3Guard::enter(kpt.pml4_frame());
         KernelPageTable::new(active_cr3).map_page(page, frame, flags)
     }
 }
@@ -803,7 +892,21 @@ pub fn unmap_page(page: Page) -> Result<PhysFrame, &'static str> {
     if active_cr3 == kpt.pml4_frame() {
         kpt.unmap_page(page)
     } else {
+        let _cr3_guard = KernelCr3Guard::enter(kpt.pml4_frame());
         KernelPageTable::new(active_cr3).unmap_page(page)
+    }
+}
+
+/// Unmaps a user-accessible 4 KiB page from the currently active page table (CR3).
+pub fn unmap_user_page(page: Page) -> Option<(PhysFrame, PageTableFlags)> {
+    let (active_cr3, _) = x86::read_cr3();
+    let mut guard = KERNEL_PAGE_TABLE.lock();
+    let kpt = guard.as_mut()?;
+    if active_cr3 == kpt.pml4_frame() {
+        kpt.unmap_user_page(page)
+    } else {
+        let _cr3_guard = KernelCr3Guard::enter(kpt.pml4_frame());
+        KernelPageTable::new(active_cr3).unmap_user_page(page)
     }
 }
 
@@ -815,6 +918,7 @@ pub fn update_page_flags(page: Page, flags: PageTableFlags) -> Result<(), &'stat
     if active_cr3 == kpt.pml4_frame() {
         kpt.update_page_flags(page, flags)
     } else {
+        let _cr3_guard = KernelCr3Guard::enter(kpt.pml4_frame());
         KernelPageTable::new(active_cr3).update_page_flags(page, flags)
     }
 }

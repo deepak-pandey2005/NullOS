@@ -208,6 +208,97 @@ impl Inode for RamDirectory {
         }
     }
 
+    fn rename(&self, old_name: &str, new_parent: &Arc<dyn Inode>, new_name: &str) -> Result<(), FsError> {
+        if old_name.is_empty() || new_name.is_empty() || old_name == "." || old_name == ".." || new_name == "." || new_name == ".." {
+            return Err(FsError::InvalidInput);
+        }
+        let new_dir = new_parent
+            .as_any()
+            .and_then(|a| a.downcast_ref::<RamDirectory>())
+            .ok_or(FsError::Unsupported)?;
+
+        if core::ptr::eq(self, new_dir) {
+            let mut children = self.children.lock();
+            let src_is_dir = children
+                .get(old_name)
+                .ok_or(FsError::NotFound)?
+                .stat()
+                .file_type
+                == FileType::Directory;
+            if old_name == new_name {
+                return Ok(());
+            }
+            if let Some(existing) = children.get(new_name) {
+                let dst_is_dir = existing.stat().file_type == FileType::Directory;
+                if src_is_dir && !dst_is_dir {
+                    return Err(FsError::NotADirectory);
+                }
+                if !src_is_dir && dst_is_dir {
+                    return Err(FsError::IsADirectory);
+                }
+                if dst_is_dir {
+                    if let Ok(entries) = existing.read_dir() {
+                        if !entries.is_empty() {
+                            return Err(FsError::InvalidInput);
+                        }
+                    }
+                }
+            }
+            let node = children.remove(old_name).ok_or(FsError::NotFound)?;
+            children.insert(new_name.to_string(), node);
+            let mut dirs = self.dirs.lock();
+            if let Some(d) = dirs.remove(old_name) {
+                dirs.insert(new_name.to_string(), d);
+            } else {
+                dirs.remove(new_name);
+            }
+            Ok(())
+        } else {
+            let src_is_dir = {
+                let src_children = self.children.lock();
+                src_children
+                    .get(old_name)
+                    .ok_or(FsError::NotFound)?
+                    .stat()
+                    .file_type
+                    == FileType::Directory
+            };
+            // Check destination before removing source
+            {
+                let dst_children = new_dir.children.lock();
+                if let Some(existing) = dst_children.get(new_name) {
+                    let dst_is_dir = existing.stat().file_type == FileType::Directory;
+                    if src_is_dir && !dst_is_dir {
+                        return Err(FsError::NotADirectory);
+                    }
+                    if !src_is_dir && dst_is_dir {
+                        return Err(FsError::IsADirectory);
+                    }
+                    if dst_is_dir {
+                        if let Ok(entries) = existing.read_dir() {
+                            if !entries.is_empty() {
+                                return Err(FsError::InvalidInput);
+                            }
+                        }
+                    }
+                }
+            }
+            let node = {
+                let mut src_children = self.children.lock();
+                src_children.remove(old_name).ok_or(FsError::NotFound)?
+            };
+            let dir_entry = self.dirs.lock().remove(old_name);
+            new_dir.children.lock().insert(new_name.to_string(), node);
+            let mut dst_dirs = new_dir.dirs.lock();
+            if let Some(d) = dir_entry {
+                dst_dirs.insert(new_name.to_string(), d);
+            } else {
+                dst_dirs.remove(new_name);
+            }
+            Ok(())
+        }
+    }
+
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         Some(self)
     }
@@ -279,6 +370,15 @@ impl Inode for ConsoleDevice {
                 }
                 // Yield thread to wait for input
                 crate::task::yield_now();
+                let rflags: u64;
+                unsafe {
+                    core::arch::asm!("pushfq; pop {}", out(reg) rflags, options(nomem));
+                }
+                if (rflags & 0x200) == 0 {
+                    unsafe {
+                        core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
+                    }
+                }
             }
         }
         Ok(read_bytes)

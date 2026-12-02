@@ -39,6 +39,31 @@ pub struct AddressSpace {
     pml4_frame: PhysFrame,
 }
 
+struct IrqKernelCr3Guard {
+    cr3: Option<paging::KernelCr3Guard>,
+    was_enabled: bool,
+}
+
+impl IrqKernelCr3Guard {
+    #[inline]
+    fn enter() -> Self {
+        let was_enabled = crate::sync::are_interrupts_enabled();
+        crate::sync::disable_interrupts();
+        let cr3 = paging::kernel_pml4_frame().map(paging::KernelCr3Guard::enter);
+        Self { cr3, was_enabled }
+    }
+}
+
+impl Drop for IrqKernelCr3Guard {
+    #[inline]
+    fn drop(&mut self) {
+        self.cr3 = None;
+        if self.was_enabled {
+            crate::sync::enable_interrupts();
+        }
+    }
+}
+
 impl AddressSpace {
     /// Creates a new isolated user address space.
     ///
@@ -53,6 +78,7 @@ impl AddressSpace {
     /// - `Ok(AddressSpace)` on successful allocation.
     /// - `Err(&'static str)` if physical RAM is exhausted.
     pub fn new() -> Result<Self, &'static str> {
+        let _irq_cr3 = IrqKernelCr3Guard::enter();
         let pml4_frame = super::alloc_frame().ok_or("Out of memory for process PML4")?;
 
         let mut space = Self { pml4_frame };
@@ -216,6 +242,7 @@ impl AddressSpace {
 
     /// Deep-clones all user-accessible 4 KiB pages into a brand new isolated [`AddressSpace`].
     pub fn clone_user(&self) -> Result<Self, &'static str> {
+        let _irq_cr3 = IrqKernelCr3Guard::enter();
         let child = Self::new()?;
         let mut child_kpt = child.page_table();
 
@@ -307,6 +334,8 @@ impl Drop for AddressSpace {
                 return;
             }
         }
+
+        let _irq_cr3 = IrqKernelCr3Guard::enter();
 
         unsafe {
             let pml4 = &*(self.pml4_frame.start_address().as_ptr::<PageTable>());

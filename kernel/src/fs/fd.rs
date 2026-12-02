@@ -42,6 +42,8 @@ pub struct FileDescriptor {
     pub flags: OpenFlags,
     /// Current read/write byte offset within the file stream, protected by a spinlock.
     pub offset: Spinlock<usize>,
+    /// Resolved absolute path if opened via VFS path lookup (used for `dirfd` relative resolution).
+    pub path: Option<alloc::string::String>,
 }
 
 impl FileDescriptor {
@@ -51,6 +53,17 @@ impl FileDescriptor {
             inode,
             flags,
             offset: Spinlock::new(0),
+            path: None,
+        }
+    }
+
+    /// Constructs a new open file description with an associated resolved VFS path.
+    pub fn new_with_path(inode: Arc<dyn Inode>, flags: OpenFlags, path: alloc::string::String) -> Self {
+        Self {
+            inode,
+            flags,
+            offset: Spinlock::new(0),
+            path: Some(path),
         }
     }
 

@@ -81,14 +81,17 @@ impl PipeBuffer {
     }
 
     /// Reads data from the circular buffer.
+    ///
+    /// Returns `Ok(0)` (EOF) when the buffer is empty and all writers have closed (`writers == 0`).
+    /// Returns `Err(FsError::WouldBlock)` when the buffer is empty and at least one writer remains open.
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, FsError> {
         if self.count == 0 {
             if self.writers == 0 {
                 // All writers closed and buffer empty: EOF
                 return Ok(0);
             }
-            // Buffer empty but writer still open
-            return Ok(0);
+            // Buffer empty but writer(s) still open: would block
+            return Err(FsError::WouldBlock);
         }
 
         let mut read_bytes = 0;

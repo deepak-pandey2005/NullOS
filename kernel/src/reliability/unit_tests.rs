@@ -229,6 +229,120 @@ pub fn run() -> SuiteCounts {
         check!(reparent_ok, "exit_process reparents surviving children to INIT");
     }
 
+    // 12. PipeBuffer::read returns WouldBlock when empty with open writer, then Ok(0) on EOF
+    {
+        let (rfd, wfd) = crate::ipc::create_pipe();
+        let mut buf = [0u8; 8];
+        let would_block = matches!(rfd.read(&mut buf), Err(crate::fs::vfs::FsError::WouldBlock));
+        drop(wfd);
+        let eof = matches!(rfd.read(&mut buf), Ok(0));
+        check!(would_block && eof, "PipeBuffer::read WouldBlock with writer, EOF on close");
+    }
+
+    // 13. RamDirectory::rename across directories
+    {
+        use crate::fs::vfs::{FileType, Inode};
+        let d1: alloc::sync::Arc<dyn Inode> = alloc::sync::Arc::new(crate::fs::initramfs::RamDirectory::new(0o755));
+        let d2: alloc::sync::Arc<dyn Inode> = alloc::sync::Arc::new(crate::fs::initramfs::RamDirectory::new(0o755));
+        let created = d1.create("alpha.txt", FileType::File);
+        let write_ok = created.as_ref().map(|f| f.write_at(0, b"hi").is_ok()).unwrap_or(false);
+        let ren_ok = d1.rename("alpha.txt", &d2, "beta.txt").is_ok();
+        let gone_src = matches!(d1.lookup("alpha.txt"), Err(crate::fs::vfs::FsError::NotFound));
+        let mut rbuf = [0u8; 4];
+        let read_dst = d2.lookup("beta.txt").map(|f| f.read_at(0, &mut rbuf) == Ok(2) && &rbuf[..2] == b"hi").unwrap_or(false);
+        check!(write_ok && ren_ok && gone_src && read_dst, "RamDirectory::rename moves entry across directories");
+    }
+
+    // 14. unmap_user_page unmaps USER_ACCESSIBLE page and ignores kernel-only page
+    {
+        let as1 = crate::memory::AddressSpace::new().unwrap();
+        let u_page = crate::memory::address::Page::containing_address(crate::memory::address::VirtAddr::new(0x0000_6001_0000));
+        let u_frame = crate::memory::alloc_frame().unwrap();
+        let u_flags = crate::memory::PageTableFlags::PRESENT
+            | crate::memory::PageTableFlags::WRITABLE
+            | crate::memory::PageTableFlags::USER_ACCESSIBLE;
+        let mapped = as1.page_table().map_page(u_page, u_frame, u_flags).is_ok();
+        let unmapped = as1.page_table().unmap_user_page(u_page);
+        let ok_user = matches!(unmapped, Some((f, fl)) if f == u_frame && fl.contains(crate::memory::PageTableFlags::USER_ACCESSIBLE));
+        let kernel_page = crate::memory::address::Page::containing_address(crate::memory::address::VirtAddr::new(0x0020_0000));
+        let kernel_blocked = as1.page_table().unmap_user_page(kernel_page).is_none();
+        crate::memory::dealloc_frame(u_frame);
+        drop(as1);
+        check!(mapped && ok_user && kernel_blocked, "unmap_user_page unmaps user pages only");
+    }
+
+    // 15. Syscall ABI checks: unknown -> -ENOSYS (-38), getcwd(NULL) -> -EFAULT (-14), munmap(unaligned) -> -EINVAL (-22), pipe(NULL) -> -EFAULT (-14), readv/writev(0) -> 0
+    {
+        let ret_enosys = crate::task::syscall::syscall_dispatcher(9999, 0, 0, 0, 0, 0, 0) as i64;
+        let ret_getcwd_null = crate::task::syscall::syscall_dispatcher(79, 0, 64, 0, 0, 0, 0) as i64;
+        let ret_munmap_bad = crate::task::syscall::syscall_dispatcher(crate::task::syscall::SYS_MUNMAP, 0x6000_0001, 4096, 0, 0, 0, 0) as i64;
+        let ret_pipe_null = crate::task::syscall::syscall_dispatcher(crate::task::syscall::SYS_PIPE, 0, 0, 0, 0, 0, 0) as i64;
+        let ret_readv_zero = crate::task::syscall::syscall_dispatcher(crate::task::syscall::SYS_READV, 0, 0, 0, 0, 0, 0) as i64;
+        let ret_writev_zero = crate::task::syscall::syscall_dispatcher(crate::task::syscall::SYS_WRITEV, 1, 0, 0, 0, 0, 0) as i64;
+        let ret_unlinkat_bad = crate::task::syscall::syscall_dispatcher(263, 0, 0, 0x1234, 0, 0, 0) as i64;
+        check!(
+            ret_enosys == -38
+                && ret_getcwd_null == -14
+                && ret_munmap_bad == -22
+                && ret_pipe_null == -14
+                && ret_readv_zero == 0
+                && ret_writev_zero == 0
+                && ret_unlinkat_bad == -22,
+            "Syscall ABI returns -ENOSYS, -EFAULT, -EINVAL, and zero-iovec 0"
+        );
+    }
+
+    // 16. RamDirectory::rename rejects dir-over-file and file-over-dir
+    {
+        use crate::fs::vfs::{FileType, FsError, Inode};
+        let d: alloc::sync::Arc<dyn Inode> = alloc::sync::Arc::new(crate::fs::initramfs::RamDirectory::new(0o755));
+        let ok_create = d.create("f", FileType::File).is_ok() && d.create("sub", FileType::Directory).is_ok();
+        let dir_over_file = matches!(d.rename("sub", &d, "f"), Err(FsError::NotADirectory));
+        let file_over_dir = matches!(d.rename("f", &d, "sub"), Err(FsError::IsADirectory));
+        check!(ok_create && dir_over_file && file_over_dir, "RamDirectory::rename enforces file/dir type compatibility");
+    }
+
+    // 17. SYS_IOCTL returns -ENOTTY (-25) on non-tty (pipe) fd
+    {
+        let (rfd, wfd) = crate::ipc::create_pipe();
+        let pid = crate::task::syscall::current_pid();
+        let fd_num = {
+            let table = crate::task::process::PROCESS_TABLE.lock();
+            table.get(pid).and_then(|p| p.fd_table.alloc_fd(rfd).ok())
+        };
+        let ioctl_ret = if let Some(fd) = fd_num {
+            let r = crate::task::syscall::syscall_dispatcher(crate::task::syscall::SYS_IOCTL, fd as u64, 0x5401, 0, 0, 0, 0) as i64;
+            let _ = crate::task::syscall::syscall_dispatcher(crate::task::syscall::SYS_CLOSE, fd as u64, 0, 0, 0, 0, 0);
+            r
+        } else {
+            0
+        };
+        drop(wfd);
+        check!(ioctl_ret == -25, "SYS_IOCTL returns -ENOTTY (-25) on pipe fd");
+    }
+
+    // 18. SYS_MMAP + SYS_MUNMAP round-trip in active address space
+    {
+        let mapped_addr = crate::task::syscall::syscall_dispatcher(
+            crate::task::syscall::SYS_MMAP,
+            0,
+            4096,
+            crate::task::syscall::PROT_READ | crate::task::syscall::PROT_WRITE,
+            0x22,
+            (-1i64) as u64,
+            0,
+        );
+        let mapped_ok = mapped_addr >= 0x6000_0000 && (mapped_addr & 0xFFF) == 0;
+        let unmap_ret = if mapped_ok {
+            crate::task::syscall::syscall_dispatcher(crate::task::syscall::SYS_MUNMAP, mapped_addr, 4096, 0, 0, 0, 0) as i64
+        } else {
+            -1
+        };
+        let page = crate::memory::address::Page::containing_address(crate::memory::address::VirtAddr::new(mapped_addr));
+        let still_mapped = crate::memory::paging::unmap_user_page(page).is_some();
+        check!(mapped_ok && unmap_ret == 0 && !still_mapped, "SYS_MMAP + SYS_MUNMAP unmaps and frees user page");
+    }
+
     crate::println!("[M42/UNIT] Completed: passed={}, failed={}", passed, failed);
     SuiteCounts::record(passed, failed)
 }

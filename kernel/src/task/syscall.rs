@@ -284,12 +284,66 @@ pub extern "C" fn syscall_dispatcher(
     ret
 }
 
+const AT_FDCWD: i32 = -100;
+const AT_EMPTY_PATH: u64 = 0x1000;
+const AT_REMOVEDIR: u64 = 0x200;
+
+fn fs_err_to_errno(e: crate::fs::vfs::FsError) -> i64 {
+    match e {
+        crate::fs::vfs::FsError::NotFound => -2,          // -ENOENT
+        crate::fs::vfs::FsError::PermissionDenied => -13, // -EACCES
+        crate::fs::vfs::FsError::AlreadyExists => -17,    // -EEXIST
+        crate::fs::vfs::FsError::NotADirectory => -20,    // -ENOTDIR
+        crate::fs::vfs::FsError::IsADirectory => -21,     // -EISDIR
+        crate::fs::vfs::FsError::InvalidInput => -22,     // -EINVAL
+        crate::fs::vfs::FsError::IoError => -5,           // -EIO
+        crate::fs::vfs::FsError::NoSpace => -28,          // -ENOSPC
+        crate::fs::vfs::FsError::Unsupported => -38,      // -ENOSYS
+        crate::fs::vfs::FsError::BadFileDescriptor => -9, // -EBADF
+        crate::fs::vfs::FsError::WouldBlock => -11,       // -EAGAIN
+    }
+}
+
+fn resolve_path_at(dirfd: i32, raw: &str) -> Result<alloc::string::String, i64> {
+    if raw.is_empty() {
+        return Err(-2); // -ENOENT
+    }
+    if raw.starts_with('/') {
+        return Ok(crate::fs::vfs::clean_path(raw));
+    }
+    let cur_pid = current_pid();
+    let table = super::process::PROCESS_TABLE.lock();
+    let proc = table
+        .get(cur_pid)
+        .or_else(|| table.get(super::process::ProcessId::INIT))
+        .ok_or(-9i64)?;
+    let base = if dirfd == AT_FDCWD {
+        proc.cwd.clone()
+    } else if dirfd >= 0 {
+        let desc = proc.fd_table.get(dirfd).map_err(|_| -9i64)?;
+        if desc.inode.stat().file_type != crate::fs::vfs::FileType::Directory {
+            return Err(-20); // -ENOTDIR
+        }
+        desc.path.clone().ok_or(-2i64)?
+    } else {
+        return Err(-9); // -EBADF
+    };
+    let combined = if base == "/" {
+        alloc::format!("/{}", raw)
+    } else {
+        alloc::format!("{}/{}", base, raw)
+    };
+    Ok(crate::fs::vfs::clean_path(&combined))
+}
+
 fn linux_st_mode(st: &crate::fs::vfs::FileStat) -> u32 {
     let type_bits = match st.file_type {
         crate::fs::vfs::FileType::Directory => 0o040000,
         crate::fs::vfs::FileType::File => 0o100000,
         crate::fs::vfs::FileType::CharDevice => 0o020000,
-        _ => 0o100000,
+        crate::fs::vfs::FileType::BlockDevice => 0o060000,
+        crate::fs::vfs::FileType::Fifo => 0o010000,
+        crate::fs::vfs::FileType::Socket => 0o140000,
     };
     type_bits | (st.mode & 0o7777)
 }
@@ -348,6 +402,9 @@ fn syscall_dispatcher_inner(
         79 => {
             let buf_ptr = a1 as *mut u8;
             let size = a2 as usize;
+            if buf_ptr.is_null() {
+                return (-14i64) as u64; // -EFAULT
+            }
             let cwd = {
                 let cur_pid = current_pid();
                 let table = super::process::PROCESS_TABLE.lock();
@@ -357,14 +414,20 @@ fn syscall_dispatcher_inner(
                     .unwrap_or_else(|| alloc::string::String::from("/"))
             };
             let bytes = cwd.as_bytes();
-            if buf_ptr.is_null() || size <= bytes.len() || crate::security::validate_user_buffer(buf_ptr, bytes.len() + 1).is_err() {
+            if size <= bytes.len() {
+                if crate::security::validate_user_buffer(buf_ptr, size.max(1)).is_err() {
+                    return (-14i64) as u64; // -EFAULT
+                }
                 return (-34i64) as u64; // -ERANGE
+            }
+            if crate::security::validate_user_buffer(buf_ptr, bytes.len() + 1).is_err() {
+                return (-14i64) as u64; // -EFAULT
             }
             unsafe {
                 core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, bytes.len());
                 *buf_ptr.add(bytes.len()) = 0;
             }
-            buf_ptr as u64
+            (bytes.len() + 1) as u64
         }
         // Linux chdir (80)
         80 => {
@@ -373,6 +436,9 @@ fn syscall_dispatcher_inner(
                 Ok(p) => p,
                 Err(_) => return (-14i64) as u64,
             };
+            if raw.is_empty() {
+                return (-2i64) as u64; // -ENOENT
+            }
             let cur_pid = current_pid();
             let base = {
                 let table = super::process::PROCESS_TABLE.lock();
@@ -569,16 +635,42 @@ fn syscall_dispatcher_inner(
         }
         // Linux openat (257)
         257 => {
+            let dirfd = a1 as i32;
             let path_ptr = a2 as *const u8;
             let flags_bits = a3;
-            let path = match crate::security::copy_str_from_user(path_ptr, 256) {
+            let raw_path = match crate::security::copy_str_from_user(path_ptr, 256) {
                 Ok(p) => p,
                 Err(_) => return (-14i64) as u64,
             };
             let flags = crate::fs::vfs::OpenFlags::from_bits(flags_bits);
-            match crate::fs::vfs::VFS.open(&path, flags) {
+            if raw_path.is_empty() && (flags_bits & AT_EMPTY_PATH) != 0 && dirfd >= 0 {
+                let cur_pid = current_pid();
+                let proc_table = super::process::PROCESS_TABLE.lock();
+                let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                if let Some(proc) = proc {
+                    let orig = match proc.fd_table.get(dirfd) {
+                        Ok(d) => d,
+                        Err(_) => return (-9i64) as u64,
+                    };
+                    let desc = if let Some(ref p) = orig.path {
+                        alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new_with_path(orig.inode.clone(), flags, p.clone()))
+                    } else {
+                        alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new(orig.inode.clone(), flags))
+                    };
+                    return match proc.fd_table.alloc_fd(desc) {
+                        Ok(fd) => fd as u64,
+                        Err(_) => (-24i64) as u64,
+                    };
+                }
+                return (-9i64) as u64;
+            }
+            let resolved = match resolve_path_at(dirfd, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
+            };
+            match crate::fs::vfs::VFS.open(&resolved, flags) {
                 Ok(inode) => {
-                    let desc = alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new(inode, flags));
+                    let desc = alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new_with_path(inode, flags, resolved));
                     let cur_pid = current_pid();
                     let proc_table = super::process::PROCESS_TABLE.lock();
                     let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
@@ -591,48 +683,89 @@ fn syscall_dispatcher_inner(
                         (-9i64) as u64
                     }
                 }
-                Err(_) => (-2i64) as u64,
+                Err(e) => fs_err_to_errno(e) as u64,
             }
         }
         // Linux newfstatat (262)
         262 => {
+            let dirfd = a1 as i32;
             let path_ptr = a2 as *const u8;
             let statbuf_ptr = a3 as *mut u8;
+            let at_flags = a4;
             if statbuf_ptr.is_null() || crate::security::validate_user_buffer(statbuf_ptr, 144).is_err() {
                 return (-14i64) as u64;
             }
-            let path = match crate::security::copy_str_from_user(path_ptr, 256) {
+            let raw_path = match crate::security::copy_str_from_user(path_ptr, 256) {
                 Ok(p) => p,
                 Err(_) => return (-14i64) as u64,
             };
-            let resolved = if path.is_empty() { "/" } else { path.as_str() };
-            match crate::fs::vfs::VFS.resolve_path(resolved) {
+            if raw_path.is_empty() && (at_flags & AT_EMPTY_PATH) != 0 {
+                if dirfd == AT_FDCWD {
+                    let cwd = {
+                        let cur_pid = current_pid();
+                        let table = super::process::PROCESS_TABLE.lock();
+                        table
+                            .get(cur_pid)
+                            .map(|p| p.cwd.clone())
+                            .unwrap_or_else(|| alloc::string::String::from("/"))
+                    };
+                    return match crate::fs::vfs::VFS.resolve_path(&cwd) {
+                        Ok(inode) => {
+                            let st = inode.stat();
+                            unsafe { write_linux_stat(statbuf_ptr, &st); }
+                            0
+                        }
+                        Err(e) => fs_err_to_errno(e) as u64,
+                    };
+                } else {
+                    let cur_pid = current_pid();
+                    let proc_table = super::process::PROCESS_TABLE.lock();
+                    let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                    return match proc.and_then(|p| p.fd_table.get(dirfd).ok()) {
+                        Some(desc) => {
+                            let st = desc.inode.stat();
+                            unsafe { write_linux_stat(statbuf_ptr, &st); }
+                            0
+                        }
+                        None => (-9i64) as u64,
+                    };
+                }
+            }
+            let resolved = match resolve_path_at(dirfd, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
+            };
+            match crate::fs::vfs::VFS.resolve_path(&resolved) {
                 Ok(inode) => {
                     let st = inode.stat();
                     unsafe { write_linux_stat(statbuf_ptr, &st); }
                     0
                 }
-                Err(_) => (-2i64) as u64,
+                Err(e) => fs_err_to_errno(e) as u64,
             }
         }
-        // Linux fcntl (72) / lstat (6) -> treat lstat like stat
+        // Linux lstat (6) -> treat lstat like stat (resolved with proc.cwd)
         6 => {
             let path_ptr = a1 as *const u8;
             let statbuf_ptr = a2 as *mut u8;
             if statbuf_ptr.is_null() || crate::security::validate_user_buffer(statbuf_ptr, 144).is_err() {
                 return (-14i64) as u64;
             }
-            let path = match crate::security::copy_str_from_user(path_ptr, 256) {
+            let raw_path = match crate::security::copy_str_from_user(path_ptr, 256) {
                 Ok(p) => p,
                 Err(_) => return (-14i64) as u64,
             };
-            match crate::fs::vfs::VFS.resolve_path(&path) {
+            let resolved = match resolve_path_at(AT_FDCWD, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
+            };
+            match crate::fs::vfs::VFS.resolve_path(&resolved) {
                 Ok(inode) => {
                     let st = inode.stat();
                     unsafe { write_linux_stat(statbuf_ptr, &st); }
                     0
                 }
-                Err(_) => (-2i64) as u64,
+                Err(e) => fs_err_to_errno(e) as u64,
             }
         }
         // Linux getpgrp (111) & getpgid (121)
@@ -668,73 +801,35 @@ fn syscall_dispatcher_inner(
             let buf_ptr = a2 as *mut u8;
             let len = a3 as usize;
 
-            if buf_ptr.is_null() || len == 0 {
+            if len == 0 {
                 return 0;
             }
-
-            if crate::security::validate_user_buffer(buf_ptr as *const u8, len).is_err() {
-                return u64::MAX;
+            if buf_ptr.is_null() || crate::security::validate_user_buffer(buf_ptr as *const u8, len).is_err() {
+                return (-14i64) as u64; // -EFAULT
             }
 
-            if fd == 0 {
-                let mut read_bytes = 0;
-                while read_bytes < len {
-                    crate::drivers::usb::poll_inputs();
-                    let ch = if let Some(c) = crate::drivers::usb::read_char() {
-                        Some(c as u8)
-                    } else if let Some(c) = crate::drivers::keyboard::read_char() {
-                        Some(c as u8)
-                    } else if let Some(b) = crate::drivers::serial::read_byte() {
-                        Some(b)
-                    } else {
-                        None
-                    };
+            let handle = {
+                let cur_pid = current_pid();
+                let proc_table = super::process::PROCESS_TABLE.lock();
+                let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                match proc.and_then(|p| p.fd_table.get(fd).ok()) {
+                    Some(h) => h,
+                    None => return (-9i64) as u64, // -EBADF
+                }
+            };
 
-                    if let Some(b) = ch {
-                        if crate::fs::initramfs::console_echo_enabled() {
-                            unsafe {
-                                crate::drivers::serial::write_byte(b);
-                            }
-                        }
-                        unsafe {
-                            *buf_ptr.add(read_bytes) = b;
-                        }
-                        read_bytes += 1;
-                        if b == b'\n' || b == b'\r' {
-                            break;
-                        }
-                    } else {
-                        if read_bytes > 0 {
-                            break;
+            let slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, len) };
+            loop {
+                match handle.read(slice) {
+                    Ok(bytes) => return bytes as u64,
+                    Err(crate::fs::vfs::FsError::WouldBlock) => {
+                        if handle.flags.nonblock {
+                            return (-11i64) as u64; // -EAGAIN
                         }
                         super::yield_now();
-                        // Halt CPU briefly until next IRQ (timer/keyboard/serial) so idle shell
-                        // does not peg host CPU at 100% and starve QEMU keyboard event handling.
-                        // Re-disable interrupts immediately after wake so syscall exit runs with IF=0.
-                        unsafe {
-                            core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
-                        }
                     }
+                    Err(e) => return fs_err_to_errno(e) as u64,
                 }
-                return read_bytes as u64;
-            }
-
-            let cur_pid = current_pid();
-            let proc_table = super::process::PROCESS_TABLE.lock();
-            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
-            if let Some(proc) = proc {
-                if let Ok(handle) = proc.fd_table.get(fd) {
-                    let slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, len) };
-                    match handle.read(slice) {
-                        Ok(bytes) => bytes as u64,
-                        Err(crate::fs::vfs::FsError::WouldBlock) => (-11i64) as u64,
-                        Err(_) => u64::MAX,
-                    }
-                } else {
-                    u64::MAX
-                }
-            } else {
-                u64::MAX
             }
         }
         SYS_WRITE => {
@@ -742,74 +837,59 @@ fn syscall_dispatcher_inner(
             let buf_ptr = a2 as *const u8;
             let len = a3 as usize;
 
-            if buf_ptr.is_null() || len == 0 {
+            if len == 0 {
                 return 0;
             }
-
-            if crate::security::validate_user_buffer(buf_ptr, len).is_err() {
-                return u64::MAX;
+            if buf_ptr.is_null() || crate::security::validate_user_buffer(buf_ptr, len).is_err() {
+                return (-14i64) as u64; // -EFAULT
             }
 
-            let slice = unsafe { core::slice::from_raw_parts(buf_ptr, len) };
-            if fd == 1 || fd == 2 {
-                if let Ok(s) = core::str::from_utf8(slice) {
-                    print!("{}", s);
-                } else {
-                    for &b in slice {
-                        unsafe {
-                            crate::drivers::serial::write_byte(b);
-                        }
-                    }
-                }
-                len as u64
-            } else {
+            let handle = {
                 let cur_pid = current_pid();
                 let proc_table = super::process::PROCESS_TABLE.lock();
                 let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
-                if let Some(proc) = proc {
-                    if let Ok(handle) = proc.fd_table.get(fd) {
-                        match handle.write(slice) {
-                            Ok(bytes) => bytes as u64,
-                            Err(crate::fs::vfs::FsError::WouldBlock) => (-11i64) as u64,
-                            Err(_) => u64::MAX,
-                        }
-                    } else {
-                        u64::MAX
-                    }
-                } else {
-                    u64::MAX
+                match proc.and_then(|p| p.fd_table.get(fd).ok()) {
+                    Some(h) => h,
+                    None => return (-9i64) as u64, // -EBADF
                 }
+            };
+
+            let slice = unsafe { core::slice::from_raw_parts(buf_ptr, len) };
+            match handle.write(slice) {
+                Ok(bytes) => bytes as u64,
+                Err(crate::fs::vfs::FsError::WouldBlock) => (-11i64) as u64,
+                Err(e) => fs_err_to_errno(e) as u64,
             }
         }
         SYS_OPEN => {
             let path_ptr = a1 as *const u8;
             let flags_bits = a2;
-            let path = match crate::security::copy_str_from_user(path_ptr, 256) {
+            let raw_path = match crate::security::copy_str_from_user(path_ptr, 256) {
                 Ok(p) => p,
-                Err(_) => return u64::MAX,
+                Err(_) => return (-14i64) as u64, // -EFAULT
+            };
+            let resolved = match resolve_path_at(AT_FDCWD, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
             };
 
             let flags = crate::fs::vfs::OpenFlags::from_bits(flags_bits);
-            match crate::fs::vfs::VFS.open(&path, flags) {
+            match crate::fs::vfs::VFS.open(&resolved, flags) {
                 Ok(inode) => {
-                    let desc = alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new(inode, flags));
+                    let desc = alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new_with_path(inode, flags, resolved));
                     let cur_pid = current_pid();
-                    let mut proc_table = super::process::PROCESS_TABLE.lock();
-                    let proc = if proc_table.get_mut(cur_pid).is_some() {
-                        proc_table.get_mut(cur_pid)
-                    } else {
-                        proc_table.get_mut(super::process::ProcessId::INIT)
-                    };
+                    let proc_table = super::process::PROCESS_TABLE.lock();
+                    let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
                     if let Some(proc) = proc {
                         match proc.fd_table.alloc_fd(desc) {
                             Ok(fd) => fd as u64,
-                            Err(_) => u64::MAX,
+                            Err(_) => (-24i64) as u64, // -EMFILE
                         }
                     } else {
-                        u64::MAX
+                        (-9i64) as u64
                     }
                 }
-                Err(_) => u64::MAX,
+                Err(e) => fs_err_to_errno(e) as u64,
             }
         }
         SYS_CLOSE => {
@@ -857,18 +937,22 @@ fn syscall_dispatcher_inner(
                 return (-14i64) as u64;
             }
 
-            let path = match crate::security::copy_str_from_user(path_ptr, 256) {
+            let raw_path = match crate::security::copy_str_from_user(path_ptr, 256) {
                 Ok(p) => p,
                 Err(_) => return (-14i64) as u64,
             };
+            let resolved = match resolve_path_at(AT_FDCWD, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
+            };
 
-            match crate::fs::vfs::VFS.resolve_path(&path) {
+            match crate::fs::vfs::VFS.resolve_path(&resolved) {
                 Ok(inode) => {
                     let st = inode.stat();
                     unsafe { write_linux_stat(stat_ptr, &st); }
                     0
                 }
-                Err(_) => (-2i64) as u64,
+                Err(e) => fs_err_to_errno(e) as u64,
             }
         }
         SYS_EXIT => {
@@ -944,7 +1028,32 @@ fn syscall_dispatcher_inner(
             sys_mmap(addr, len, prot, flags, fd)
         }
         SYS_MUNMAP => {
-            // Graceful munmap handling
+            let addr = a1;
+            let len = a2 as usize;
+            if (addr & 0xFFF) != 0 || len == 0 {
+                return (-22i64) as u64; // -EINVAL
+            }
+            let num_pages = (len + (PAGE_SIZE_4K as usize) - 1) / (PAGE_SIZE_4K as usize);
+            let total_bytes = (num_pages as u64).checked_mul(PAGE_SIZE_4K);
+            let end = total_bytes.and_then(|b| addr.checked_add(b));
+            let end = match end {
+                Some(e) if addr >= 0x0040_0000 && e <= crate::security::USER_SPACE_CEILING => e,
+                _ => return (-22i64) as u64, // -EINVAL
+            };
+
+            let mut cur = addr;
+            while cur < end {
+                let page = Page::containing_address(VirtAddr::new(cur));
+                if let Some((frame, flags)) = crate::memory::paging::unmap_user_page(page) {
+                    if !flags.contains(PageTableFlags::SHARED)
+                        && (cur < crate::graphics::USER_FB_MAP_VADDR
+                            || cur >= crate::graphics::USER_FB_MAP_VADDR + 0x0100_0000_0000)
+                    {
+                        crate::memory::dealloc_frame(frame);
+                    }
+                }
+                cur += PAGE_SIZE_4K;
+            }
             0
         }
         SYS_IOCTL => {
@@ -952,61 +1061,43 @@ fn syscall_dispatcher_inner(
             let cmd = a2 as u32;
             let arg = a3 as usize;
 
-            let cur_pid = current_pid();
-            let mut proc_table = super::process::PROCESS_TABLE.lock();
-            let proc = if proc_table.get_mut(cur_pid).is_some() {
-                proc_table.get_mut(cur_pid)
-            } else {
-                proc_table.get_mut(super::process::ProcessId::INIT)
+            let file_desc = {
+                let cur_pid = current_pid();
+                let proc_table = super::process::PROCESS_TABLE.lock();
+                let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                match proc.and_then(|p| p.fd_table.get(fd).ok()) {
+                    Some(d) => d,
+                    None => return (-9i64) as u64, // -EBADF
+                }
             };
 
-            if let Some(proc) = proc {
-                if let Ok(file_desc) = proc.fd_table.get(fd) {
-                    match file_desc.inode.ioctl(cmd, arg) {
-                        Ok(ret) => ret as u64,
-                        Err(crate::fs::vfs::FsError::Unsupported) => 0, // Tolerate unsupported ioctls gracefully
-                        Err(crate::fs::vfs::FsError::InvalidInput) => (-22i64) as u64, // -EINVAL
-                        Err(_) => (-1i64) as u64, // -EPERM / error
-                    }
-                } else {
-                    (-9i64) as u64 // -EBADF
-                }
-            } else {
-                (-9i64) as u64
+            match file_desc.inode.ioctl(cmd, arg) {
+                Ok(ret) => ret as u64,
+                Err(crate::fs::vfs::FsError::Unsupported) => (-25i64) as u64, // -ENOTTY
+                Err(crate::fs::vfs::FsError::InvalidInput) => (-22i64) as u64, // -EINVAL
+                Err(_) => (-1i64) as u64, // -EPERM / error
             }
         }
         SYS_FSTAT => {
             let fd = a1 as i32;
             let statbuf_ptr = a2 as *mut u8;
-            if statbuf_ptr.is_null() || crate::security::validate_user_buffer(statbuf_ptr, 64).is_err() {
+            if statbuf_ptr.is_null() || crate::security::validate_user_buffer(statbuf_ptr, 144).is_err() {
                 return (-14i64) as u64; // -EFAULT
             }
-            let cur_pid = current_pid();
-            let mut proc_table = super::process::PROCESS_TABLE.lock();
-            let proc = if proc_table.get_mut(cur_pid).is_some() {
-                proc_table.get_mut(cur_pid)
-            } else {
-                proc_table.get_mut(super::process::ProcessId::INIT)
-            };
-            if let Some(proc) = proc {
-                if let Ok(file_desc) = proc.fd_table.get(fd) {
-                    let st = file_desc.inode.stat();
-                    let mode = linux_st_mode(&st);
-                    // Populate minimal POSIX/Linux stat struct
-                    unsafe {
-                        core::ptr::write_bytes(statbuf_ptr, 0, 64);
-                        *(statbuf_ptr.add(0) as *mut u64) = 1; // st_dev
-                        *(statbuf_ptr.add(8) as *mut u64) = st.inode_num; // st_ino
-                        *(statbuf_ptr.add(24) as *mut u32) = mode; // st_mode
-                        *(statbuf_ptr.add(48) as *mut u64) = st.size as u64; // st_size
-                    }
-                    0
-                } else {
-                    (-9i64) as u64 // -EBADF
+            let file_desc = {
+                let cur_pid = current_pid();
+                let proc_table = super::process::PROCESS_TABLE.lock();
+                let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                match proc.and_then(|p| p.fd_table.get(fd).ok()) {
+                    Some(d) => d,
+                    None => return (-9i64) as u64, // -EBADF
                 }
-            } else {
-                (-9i64) as u64
+            };
+            let st = file_desc.inode.stat();
+            unsafe {
+                write_linux_stat(statbuf_ptr, &st);
             }
+            0
         }
         SYS_MPROTECT => {
             let addr = a1;
@@ -1140,7 +1231,7 @@ fn syscall_dispatcher_inner(
         SYS_PIPE => {
             let pipefd_ptr = a1 as *mut i32;
             if pipefd_ptr.is_null() || crate::security::validate_user_buffer(pipefd_ptr as *const u8, 2 * core::mem::size_of::<i32>()).is_err() {
-                return u64::MAX;
+                return (-14i64) as u64; // -EFAULT
             }
 
             let (read_fd, write_fd) = crate::ipc::create_pipe();
@@ -1155,13 +1246,13 @@ fn syscall_dispatcher_inner(
             if let Some(proc) = proc {
                 let fd0 = match proc.fd_table.alloc_fd(read_fd) {
                     Ok(f) => f,
-                    Err(_) => return u64::MAX,
+                    Err(_) => return (-24i64) as u64, // -EMFILE
                 };
                 let fd1 = match proc.fd_table.alloc_fd(write_fd) {
                     Ok(f) => f,
                     Err(_) => {
                         let _ = proc.fd_table.close(fd0);
-                        return u64::MAX;
+                        return (-24i64) as u64; // -EMFILE
                     }
                 };
 
@@ -1171,7 +1262,7 @@ fn syscall_dispatcher_inner(
                 }
                 0
             } else {
-                u64::MAX
+                (-9i64) as u64
             }
         }
         SYS_KILL => {
@@ -1394,58 +1485,68 @@ fn syscall_dispatcher_inner(
             let iov_ptr = a2 as *const crate::task::event::IoVec;
             let iovcnt = a3 as usize;
 
-            if iov_ptr.is_null() && iovcnt > 0 {
+            if iovcnt == 0 {
+                return 0;
+            }
+            if iov_ptr.is_null() {
                 return (-14i64) as u64;
             }
             if iovcnt > 1024 {
                 return (-22i64) as u64;
             }
-            if iovcnt > 0 && crate::security::validate_user_buffer(iov_ptr as *const u8, iovcnt * core::mem::size_of::<crate::task::event::IoVec>()).is_err() {
+            if crate::security::validate_user_buffer(iov_ptr as *const u8, iovcnt * core::mem::size_of::<crate::task::event::IoVec>()).is_err() {
                 return (-14i64) as u64;
             }
 
             let iovs = unsafe { core::slice::from_raw_parts(iov_ptr, iovcnt) };
-            let cur_pid = current_pid();
-            let proc_table = super::process::PROCESS_TABLE.lock();
-            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
-            if let Some(proc) = proc {
-                if let Ok(handle) = proc.fd_table.get(fd) {
-                    let mut total_read = 0usize;
-                    for iov in iovs {
-                        if iov.iov_len == 0 {
-                            continue;
-                        }
-                        let buf_ptr = iov.iov_base as *mut u8;
-                        if crate::security::validate_user_buffer(buf_ptr, iov.iov_len).is_err() {
-                            if total_read > 0 { return total_read as u64; }
-                            return (-14i64) as u64;
-                        }
-                        let slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, iov.iov_len) };
-                        match handle.read(slice) {
-                            Ok(0) => break,
-                            Ok(n) => {
-                                total_read += n;
-                                if n < iov.iov_len {
-                                    break;
-                                }
+            let handle = {
+                let cur_pid = current_pid();
+                let proc_table = super::process::PROCESS_TABLE.lock();
+                let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                match proc.and_then(|p| p.fd_table.get(fd).ok()) {
+                    Some(h) => h,
+                    None => return (-9i64) as u64,
+                }
+            };
+
+            let mut total_read = 0usize;
+            for iov in iovs {
+                if iov.iov_len == 0 {
+                    continue;
+                }
+                let buf_ptr = iov.iov_base as *mut u8;
+                if crate::security::validate_user_buffer(buf_ptr, iov.iov_len).is_err() {
+                    if total_read > 0 { return total_read as u64; }
+                    return (-14i64) as u64;
+                }
+                let slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, iov.iov_len) };
+                loop {
+                    match handle.read(slice) {
+                        Ok(0) => return total_read as u64,
+                        Ok(n) => {
+                            total_read += n;
+                            if n < iov.iov_len {
+                                return total_read as u64;
                             }
-                            Err(crate::fs::vfs::FsError::WouldBlock) => {
-                                if total_read > 0 { return total_read as u64; }
+                            break;
+                        }
+                        Err(crate::fs::vfs::FsError::WouldBlock) => {
+                            if total_read > 0 {
+                                return total_read as u64;
+                            }
+                            if handle.flags.nonblock {
                                 return (-11i64) as u64;
                             }
-                            Err(_) => {
-                                if total_read > 0 { return total_read as u64; }
-                                return u64::MAX;
-                            }
+                            super::yield_now();
+                        }
+                        Err(e) => {
+                            if total_read > 0 { return total_read as u64; }
+                            return fs_err_to_errno(e) as u64;
                         }
                     }
-                    total_read as u64
-                } else {
-                    (-9i64) as u64
                 }
-            } else {
-                u64::MAX
             }
+            total_read as u64
         }
         // SYS_WRITEV (20): Scatter-gather vectored write from multiple buffers to a file descriptor.
         // a1 = int fd
@@ -1456,83 +1557,59 @@ fn syscall_dispatcher_inner(
             let iov_ptr = a2 as *const crate::task::event::IoVec;
             let iovcnt = a3 as usize;
 
-            if iov_ptr.is_null() && iovcnt > 0 {
+            if iovcnt == 0 {
+                return 0;
+            }
+            if iov_ptr.is_null() {
                 return (-14i64) as u64;
             }
             if iovcnt > 1024 {
                 return (-22i64) as u64;
             }
-            if iovcnt > 0 && crate::security::validate_user_buffer(iov_ptr as *const u8, iovcnt * core::mem::size_of::<crate::task::event::IoVec>()).is_err() {
+            if crate::security::validate_user_buffer(iov_ptr as *const u8, iovcnt * core::mem::size_of::<crate::task::event::IoVec>()).is_err() {
                 return (-14i64) as u64;
             }
 
             let iovs = unsafe { core::slice::from_raw_parts(iov_ptr, iovcnt) };
-            if fd == 1 || fd == 2 {
-                let mut total_written = 0usize;
-                for iov in iovs {
-                    if iov.iov_len == 0 {
-                        continue;
-                    }
-                    let buf_ptr = iov.iov_base as *const u8;
-                    if crate::security::validate_user_buffer(buf_ptr, iov.iov_len).is_err() {
-                        if total_written > 0 { return total_written as u64; }
-                        return (-14i64) as u64;
-                    }
-                    let slice = unsafe { core::slice::from_raw_parts(buf_ptr, iov.iov_len) };
-                    if let Ok(s) = core::str::from_utf8(slice) {
-                        print!("{}", s);
-                    } else {
-                        for &b in slice {
-                            unsafe {
-                                crate::drivers::serial::write_byte(b);
-                            }
-                        }
-                    }
-                    total_written += iov.iov_len;
-                }
-                total_written as u64
-            } else {
+            let handle = {
                 let cur_pid = current_pid();
                 let proc_table = super::process::PROCESS_TABLE.lock();
                 let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
-                if let Some(proc) = proc {
-                    if let Ok(handle) = proc.fd_table.get(fd) {
-                        let mut total_written = 0usize;
-                        for iov in iovs {
-                            if iov.iov_len == 0 {
-                                continue;
-                            }
-                            let buf_ptr = iov.iov_base as *const u8;
-                            if crate::security::validate_user_buffer(buf_ptr, iov.iov_len).is_err() {
-                                if total_written > 0 { return total_written as u64; }
-                                return (-14i64) as u64;
-                            }
-                            let slice = unsafe { core::slice::from_raw_parts(buf_ptr, iov.iov_len) };
-                            match handle.write(slice) {
-                                Ok(n) => {
-                                    total_written += n;
-                                    if n < iov.iov_len {
-                                        break;
-                                    }
-                                }
-                                Err(crate::fs::vfs::FsError::WouldBlock) => {
-                                    if total_written > 0 { return total_written as u64; }
-                                    return (-11i64) as u64;
-                                }
-                                Err(_) => {
-                                    if total_written > 0 { return total_written as u64; }
-                                    return u64::MAX;
-                                }
-                            }
+                match proc.and_then(|p| p.fd_table.get(fd).ok()) {
+                    Some(h) => h,
+                    None => return (-9i64) as u64,
+                }
+            };
+
+            let mut total_written = 0usize;
+            for iov in iovs {
+                if iov.iov_len == 0 {
+                    continue;
+                }
+                let buf_ptr = iov.iov_base as *const u8;
+                if crate::security::validate_user_buffer(buf_ptr, iov.iov_len).is_err() {
+                    if total_written > 0 { return total_written as u64; }
+                    return (-14i64) as u64;
+                }
+                let slice = unsafe { core::slice::from_raw_parts(buf_ptr, iov.iov_len) };
+                match handle.write(slice) {
+                    Ok(n) => {
+                        total_written += n;
+                        if n < iov.iov_len {
+                            break;
                         }
-                        total_written as u64
-                    } else {
-                        (-9i64) as u64
                     }
-                } else {
-                    u64::MAX
+                    Err(crate::fs::vfs::FsError::WouldBlock) => {
+                        if total_written > 0 { return total_written as u64; }
+                        return (-11i64) as u64;
+                    }
+                    Err(e) => {
+                        if total_written > 0 { return total_written as u64; }
+                        return fs_err_to_errno(e) as u64;
+                    }
                 }
             }
+            total_written as u64
         }
         // SYS_EPOLL_CREATE (213): Creates a new epoll file descriptor.
         // a1 = int size (ignored, must be > 0 for POSIX compatibility)
@@ -2092,6 +2169,217 @@ fn syscall_dispatcher_inner(
                 Err(_) => (-111i64) as u64,
             }
         }
+        // Linux access (21) & faccessat (269)
+        21 | 269 => {
+            let (dirfd, path_ptr, mode) = if num == 21 {
+                (AT_FDCWD, a1 as *const u8, a2 as i32)
+            } else {
+                (a1 as i32, a2 as *const u8, a3 as i32)
+            };
+            if (mode & !0x7) != 0 {
+                return (-22i64) as u64; // -EINVAL
+            }
+            let raw_path = match crate::security::copy_str_from_user(path_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64, // -EFAULT
+            };
+            let resolved = match resolve_path_at(dirfd, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
+            };
+            match crate::fs::vfs::VFS.resolve_path(&resolved) {
+                Ok(_) => 0,
+                Err(e) => fs_err_to_errno(e) as u64,
+            }
+        }
+        // Linux mkdir (83) & mkdirat (258)
+        83 | 258 => {
+            let (dirfd, path_ptr) = if num == 83 {
+                (AT_FDCWD, a1 as *const u8)
+            } else {
+                (a1 as i32, a2 as *const u8)
+            };
+            let raw_path = match crate::security::copy_str_from_user(path_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64, // -EFAULT
+            };
+            let resolved = match resolve_path_at(dirfd, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
+            };
+            if resolved == "/" {
+                return (-17i64) as u64; // -EEXIST
+            }
+            let (parent_path, leaf) = match crate::fs::vfs::split_path(&resolved) {
+                Ok(pair) => pair,
+                Err(e) => return fs_err_to_errno(e) as u64,
+            };
+            let parent_inode = match crate::fs::vfs::VFS.resolve_path(parent_path) {
+                Ok(i) => i,
+                Err(e) => return fs_err_to_errno(e) as u64,
+            };
+            if parent_inode.stat().file_type != crate::fs::vfs::FileType::Directory {
+                return (-20i64) as u64; // -ENOTDIR
+            }
+            match parent_inode.create(leaf, crate::fs::vfs::FileType::Directory) {
+                Ok(_) => 0,
+                Err(e) => fs_err_to_errno(e) as u64,
+            }
+        }
+        // Linux rmdir (84)
+        84 => {
+            let path_ptr = a1 as *const u8;
+            let raw_path = match crate::security::copy_str_from_user(path_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64,
+            };
+            let resolved = match resolve_path_at(AT_FDCWD, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
+            };
+            if resolved == "/" {
+                return (-16i64) as u64; // -EBUSY
+            }
+            let target = match crate::fs::vfs::VFS.resolve_path(&resolved) {
+                Ok(i) => i,
+                Err(e) => return fs_err_to_errno(e) as u64,
+            };
+            if target.stat().file_type != crate::fs::vfs::FileType::Directory {
+                return (-20i64) as u64; // -ENOTDIR
+            }
+            match target.read_dir() {
+                Ok(entries) if !entries.is_empty() => return (-39i64) as u64, // -ENOTEMPTY
+                Err(e) => return fs_err_to_errno(e) as u64,
+                Ok(_) => {}
+            }
+            match crate::fs::vfs::VFS.unlink(&resolved) {
+                Ok(()) => 0,
+                Err(e) => fs_err_to_errno(e) as u64,
+            }
+        }
+        // Linux unlink (87) & unlinkat (263)
+        87 | 263 => {
+            let (dirfd, path_ptr, flags) = if num == 87 {
+                (AT_FDCWD, a1 as *const u8, 0u64)
+            } else {
+                (a1 as i32, a2 as *const u8, a3)
+            };
+            if (flags & !AT_REMOVEDIR) != 0 {
+                return (-22i64) as u64; // -EINVAL
+            }
+            let raw_path = match crate::security::copy_str_from_user(path_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64,
+            };
+            let resolved = match resolve_path_at(dirfd, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
+            };
+            if resolved == "/" {
+                return (-16i64) as u64; // -EBUSY
+            }
+            let target = match crate::fs::vfs::VFS.resolve_path(&resolved) {
+                Ok(i) => i,
+                Err(e) => return fs_err_to_errno(e) as u64,
+            };
+            if (flags & AT_REMOVEDIR) != 0 {
+                if target.stat().file_type != crate::fs::vfs::FileType::Directory {
+                    return (-20i64) as u64; // -ENOTDIR
+                }
+                match target.read_dir() {
+                    Ok(entries) if !entries.is_empty() => return (-39i64) as u64, // -ENOTEMPTY
+                    Err(e) => return fs_err_to_errno(e) as u64,
+                    Ok(_) => {}
+                }
+            } else if target.stat().file_type == crate::fs::vfs::FileType::Directory {
+                return (-21i64) as u64; // -EISDIR
+            }
+            match crate::fs::vfs::VFS.unlink(&resolved) {
+                Ok(()) => 0,
+                Err(e) => fs_err_to_errno(e) as u64,
+            }
+        }
+        // Linux rename (82) & renameat (264)
+        82 | 264 => {
+            let (old_dirfd, old_ptr, new_dirfd, new_ptr) = if num == 82 {
+                (AT_FDCWD, a1 as *const u8, AT_FDCWD, a2 as *const u8)
+            } else {
+                (a1 as i32, a2 as *const u8, a3 as i32, a4 as *const u8)
+            };
+            let old_raw = match crate::security::copy_str_from_user(old_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64,
+            };
+            let new_raw = match crate::security::copy_str_from_user(new_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64,
+            };
+            let old_resolved = match resolve_path_at(old_dirfd, &old_raw) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
+            };
+            let new_resolved = match resolve_path_at(new_dirfd, &new_raw) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
+            };
+            if old_resolved == "/" || new_resolved == "/" {
+                return (-16i64) as u64; // -EBUSY
+            }
+            let (old_parent_path, old_leaf) = match crate::fs::vfs::split_path(&old_resolved) {
+                Ok(pair) => pair,
+                Err(e) => return fs_err_to_errno(e) as u64,
+            };
+            let (new_parent_path, new_leaf) = match crate::fs::vfs::split_path(&new_resolved) {
+                Ok(pair) => pair,
+                Err(e) => return fs_err_to_errno(e) as u64,
+            };
+            let old_parent = match crate::fs::vfs::VFS.resolve_path(old_parent_path) {
+                Ok(i) => i,
+                Err(e) => return fs_err_to_errno(e) as u64,
+            };
+            let new_parent = match crate::fs::vfs::VFS.resolve_path(new_parent_path) {
+                Ok(i) => i,
+                Err(e) => return fs_err_to_errno(e) as u64,
+            };
+            match old_parent.rename(old_leaf, &new_parent, new_leaf) {
+                Ok(()) => 0,
+                Err(e) => fs_err_to_errno(e) as u64,
+            }
+        }
+        // Linux readlink (89) & readlinkat (267)
+        89 | 267 => {
+            let (dirfd, path_ptr, buf_ptr, bufsiz) = if num == 89 {
+                (AT_FDCWD, a1 as *const u8, a2 as *mut u8, a3 as usize)
+            } else {
+                (a1 as i32, a2 as *const u8, a3 as *mut u8, a4 as usize)
+            };
+            if bufsiz == 0 {
+                return (-22i64) as u64; // -EINVAL
+            }
+            if buf_ptr.is_null() || crate::security::validate_user_buffer(buf_ptr, bufsiz).is_err() {
+                return (-14i64) as u64; // -EFAULT
+            }
+            let raw_path = match crate::security::copy_str_from_user(path_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64,
+            };
+            let resolved = match resolve_path_at(dirfd, &raw_path) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
+            };
+            if resolved == "/proc/self/exe" {
+                let target = b"/bin/sh";
+                let n = core::cmp::min(bufsiz, target.len());
+                unsafe {
+                    core::ptr::copy_nonoverlapping(target.as_ptr(), buf_ptr, n);
+                }
+                return n as u64;
+            }
+            match crate::fs::vfs::VFS.resolve_path(&resolved) {
+                Ok(_) => (-22i64) as u64, // -EINVAL (not a symbolic link)
+                Err(e) => fs_err_to_errno(e) as u64,
+            }
+        }
         // SYS_SPAWN (327): (path_ptr, path_len) -> 0
         SYS_SPAWN => {
             let ptr = a1 as *const u8;
@@ -2103,9 +2391,13 @@ fn syscall_dispatcher_inner(
             if crate::security::copy_from_user(&mut buf[..len], ptr).is_err() {
                 return (-14i64) as u64;
             }
-            let path = match core::str::from_utf8(&buf[..len]) {
-                Ok(s) => alloc::string::String::from(s),
+            let raw_path = match core::str::from_utf8(&buf[..len]) {
+                Ok(s) => s,
                 Err(_) => return (-22i64) as u64,
+            };
+            let path = match resolve_path_at(AT_FDCWD, raw_path) {
+                Ok(p) => p,
+                Err(e) => return e as u64,
             };
             if let Ok(inode) = crate::fs::vfs::VFS.resolve_path(&path) {
                 let size = inode.stat().size;
@@ -2131,7 +2423,7 @@ fn syscall_dispatcher_inner(
         }
         unknown => {
             println!("[SYSCALL] Unknown syscall number: {}", unknown);
-            u64::MAX
+            (-38i64) as u64 // -ENOSYS
         }
     }
 }
