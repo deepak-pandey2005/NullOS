@@ -55,6 +55,8 @@ impl AddressSpace {
     pub fn new() -> Result<Self, &'static str> {
         let pml4_frame = super::alloc_frame().ok_or("Out of memory for process PML4")?;
 
+        let mut space = Self { pml4_frame };
+
         unsafe {
             // Zero the entire 4 KiB PML4 table
             core::ptr::write_bytes(pml4_frame.start_address().as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
@@ -84,33 +86,63 @@ impl AddressSpace {
             }
 
             // For PML4 entry 0 (covers 0..512 GiB, containing physical RAM identity mappings):
-            // We must deep-clone PDPT and PD so user-space allocations at 0x400000+ do not share
-            // intermediate Page Directories with the kernel!
+            // Allocate private PDPT and private PDs for user-space ranges (0..2 GiB) so user-space
+            // allocations (0x400000+, 0x2000_0000, 0x6000_0000, 0x7000_0000) never share mutable
+            // intermediate Page Directories with the kernel.
             if kernel_pml4[0].is_present() {
                 let user_pdpt_frame = super::alloc_frame().ok_or("Out of memory for user PDPT[0]")?;
                 core::ptr::write_bytes(user_pdpt_frame.start_address().as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
+                new_pml4[0].set_entry(
+                    user_pdpt_frame,
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+                );
                 let user_pdpt = &mut *(user_pdpt_frame.start_address().as_mut_ptr::<PageTable>());
 
                 let kern_pdpt_frame = kernel_pml4[0].frame().unwrap();
                 let kern_pdpt = &*(kern_pdpt_frame.start_address().as_ptr::<PageTable>());
 
-                // Copy entries 1..512 from kernel PDPT directly (above 1 GiB)
-                for j in 1..512 {
+                // Copy entries 2..512 from kernel PDPT without USER_ACCESSIBLE (shared kernel PDs).
+                // If user space ever maps into 2..512, KernelPageTable::map_page clones on demand.
+                for j in 2..512 {
                     if kern_pdpt[j].is_present() {
                         user_pdpt[j] = kern_pdpt[j];
                     }
                 }
 
+                // PDPT entry 1 (1..2 GiB, covering 0x6000_0000 mmap and 0x7000_0000 user stack):
+                // Deep-clone PD if present in kernel so user mappings never mutate kernel PD.
+                if kern_pdpt[1].is_present() && !kern_pdpt[1].is_huge() {
+                    let user_pd1_frame = super::alloc_frame().ok_or("Out of memory for user PD[1]")?;
+                    core::ptr::write_bytes(user_pd1_frame.start_address().as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
+                    let user_pd1 = &mut *(user_pd1_frame.start_address().as_mut_ptr::<PageTable>());
+                    let kern_pd1_frame = kern_pdpt[1].frame().unwrap();
+                    let kern_pd1 = &*(kern_pd1_frame.start_address().as_ptr::<PageTable>());
+                    for k in 0..512 {
+                        if kern_pd1[k].is_present() {
+                            user_pd1[k] = kern_pd1[k];
+                        }
+                    }
+                    user_pdpt[1].set_entry(
+                        user_pd1_frame,
+                        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+                    );
+                }
+
                 // In PDPT entry 0 (covers 0..1 GiB, containing physical RAM identity maps):
-                if kern_pdpt[0].is_present() {
+                if kern_pdpt[0].is_present() && !kern_pdpt[0].is_huge() {
                     let user_pd_frame = super::alloc_frame().ok_or("Out of memory for user PD[0]")?;
                     core::ptr::write_bytes(user_pd_frame.start_address().as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
+                    user_pdpt[0].set_entry(
+                        user_pd_frame,
+                        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+                    );
                     let user_pd = &mut *(user_pd_frame.start_address().as_mut_ptr::<PageTable>());
 
                     let kern_pd_frame = kern_pdpt[0].frame().unwrap();
                     let kern_pd = &*(kern_pd_frame.start_address().as_ptr::<PageTable>());
 
-                    // Entries 3..512 (6 MiB .. 1 GiB) can be shared directly
+                    // Entries 3..512 (6 MiB .. 1 GiB) are copied without USER_ACCESSIBLE (shared kernel PTs).
+                    // KernelPageTable::map_page clones any PT on demand if mapped with USER_ACCESSIBLE.
                     for k in 3..512 {
                         if kern_pd[k].is_present() {
                             user_pd[k] = kern_pd[k];
@@ -129,7 +161,7 @@ impl AddressSpace {
                     // For PD[2] (4..6 MiB, contains kernel stack/BSS at 0x400000+):
                     // Deep-clone the Page Table for PD[2] so user mappings (at 0x400000..0x600000)
                     // have a private Page Table and do NOT overwrite the kernel's PT entries!
-                    if kern_pd[2].is_present() {
+                    if kern_pd[2].is_present() && !kern_pd[2].is_huge() {
                         let user_pt_frame = super::alloc_frame().ok_or("Out of memory for user PT[2]")?;
                         core::ptr::write_bytes(user_pt_frame.start_address().as_mut_ptr::<u8>(), 0, PAGE_SIZE_4K as usize);
                         let user_pt = &mut *(user_pt_frame.start_address().as_mut_ptr::<PageTable>());
@@ -149,21 +181,13 @@ impl AddressSpace {
                             PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
                         );
                     }
-
-                    user_pdpt[0].set_entry(
-                        user_pd_frame,
-                        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
-                    );
                 }
-
-                new_pml4[0].set_entry(
-                    user_pdpt_frame,
-                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
-                );
             }
         }
 
-        Ok(Self { pml4_frame })
+        // Prevent Drop from running until returned; if an early `?` occurs above, `space` is dropped cleanly.
+        let _ = &mut space;
+        Ok(space)
     }
 
     /// Returns the underlying PML4 physical frame.
@@ -197,55 +221,156 @@ impl AddressSpace {
 
         unsafe {
             let parent_pml4 = &*(self.pml4_frame.start_address().as_ptr::<PageTable>());
-            if !parent_pml4[0].is_present() {
-                return Ok(child);
-            }
-            let parent_pdpt = &*(parent_pml4[0].phys_addr().as_ptr::<PageTable>());
-            for pdpt_idx in 0..512usize {
-                if !parent_pdpt[pdpt_idx].is_present()
-                    || parent_pdpt[pdpt_idx].is_huge()
-                    || !parent_pdpt[pdpt_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+            for pml4_idx in 0..511usize {
+                if !parent_pml4[pml4_idx].is_present()
+                    || parent_pml4[pml4_idx].is_huge()
+                    || !parent_pml4[pml4_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
                 {
                     continue;
                 }
-                let parent_pd = &*(parent_pdpt[pdpt_idx].phys_addr().as_ptr::<PageTable>());
-                for pd_idx in 0..512usize {
-                    if !parent_pd[pd_idx].is_present()
-                        || parent_pd[pd_idx].is_huge()
-                        || !parent_pd[pd_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                let parent_pdpt = &*(parent_pml4[pml4_idx].phys_addr().as_ptr::<PageTable>());
+                for pdpt_idx in 0..512usize {
+                    if !parent_pdpt[pdpt_idx].is_present()
+                        || parent_pdpt[pdpt_idx].is_huge()
+                        || !parent_pdpt[pdpt_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
                     {
                         continue;
                     }
-                    let parent_pt = &*(parent_pd[pd_idx].phys_addr().as_ptr::<PageTable>());
-                    for pt_idx in 0..512usize {
-                        if !parent_pt[pt_idx].is_present()
-                            || !parent_pt[pt_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                    let parent_pd = &*(parent_pdpt[pdpt_idx].phys_addr().as_ptr::<PageTable>());
+                    for pd_idx in 0..512usize {
+                        if !parent_pd[pd_idx].is_present()
+                            || parent_pd[pd_idx].is_huge()
+                            || !parent_pd[pd_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
                         {
                             continue;
                         }
-                        let vaddr = ((pdpt_idx as u64) << 30)
-                            | ((pd_idx as u64) << 21)
-                            | ((pt_idx as u64) << 12);
-                        if vaddr < 0x0040_0000 {
-                            continue;
+                        let parent_pt = &*(parent_pd[pd_idx].phys_addr().as_ptr::<PageTable>());
+                        for pt_idx in 0..512usize {
+                            if !parent_pt[pt_idx].is_present()
+                                || !parent_pt[pt_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                            {
+                                continue;
+                            }
+                            let vaddr = ((pml4_idx as u64) << 39)
+                                | ((pdpt_idx as u64) << 30)
+                                | ((pd_idx as u64) << 21)
+                                | ((pt_idx as u64) << 12);
+                            if vaddr < 0x0040_0000 {
+                                continue;
+                            }
+                            let src_phys = parent_pt[pt_idx].phys_addr();
+                            let flags = parent_pt[pt_idx].flags();
+                            if flags.contains(PageTableFlags::SHARED) {
+                                child_kpt.map_page(
+                                    Page::containing_address(VirtAddr::new(vaddr)),
+                                    PhysFrame::containing_address(src_phys),
+                                    flags,
+                                )?;
+                            } else {
+                                let dst_frame = super::alloc_frame().ok_or("Out of memory cloning user page")?;
+                                core::ptr::copy_nonoverlapping(
+                                    src_phys.as_ptr::<u8>(),
+                                    dst_frame.start_address().as_mut_ptr::<u8>(),
+                                    PAGE_SIZE_4K as usize,
+                                );
+                                child_kpt.map_page(
+                                    Page::containing_address(VirtAddr::new(vaddr)),
+                                    dst_frame,
+                                    flags,
+                                )?;
+                            }
                         }
-                        let src_phys = parent_pt[pt_idx].phys_addr();
-                        let dst_frame = super::alloc_frame().ok_or("Out of memory cloning user page")?;
-                        core::ptr::copy_nonoverlapping(
-                            src_phys.as_ptr::<u8>(),
-                            dst_frame.start_address().as_mut_ptr::<u8>(),
-                            PAGE_SIZE_4K as usize,
-                        );
-                        child_kpt.map_page(
-                            Page::containing_address(VirtAddr::new(vaddr)),
-                            dst_frame,
-                            parent_pt[pt_idx].flags(),
-                        )?;
                     }
                 }
             }
         }
 
         Ok(child)
+    }
+}
+
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        // Never free the currently active CR3; switch back to kernel PML4 first if needed.
+        let (active_cr3, _) = paging::x86::read_cr3();
+        if active_cr3 == self.pml4_frame {
+            if let Some(k_frame) = paging::kernel_pml4_frame() {
+                unsafe {
+                    paging::x86::write_cr3(k_frame);
+                }
+            }
+        }
+
+        // Do not free the baseline kernel PML4 if it were ever wrapped.
+        if let Some(k_frame) = paging::kernel_pml4_frame() {
+            if self.pml4_frame == k_frame {
+                return;
+            }
+        }
+
+        unsafe {
+            let pml4 = &*(self.pml4_frame.start_address().as_ptr::<PageTable>());
+            // Walk PML4[0..511]; entry 511 is the recursive self-mapping.
+            for pml4_idx in 0..511usize {
+                if !pml4[pml4_idx].is_present()
+                    || pml4[pml4_idx].is_huge()
+                    || !pml4[pml4_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                {
+                    continue;
+                }
+                let pdpt_frame = pml4[pml4_idx].frame().unwrap();
+                let pdpt = &*(pdpt_frame.start_address().as_ptr::<PageTable>());
+
+                for pdpt_idx in 0..512usize {
+                    if !pdpt[pdpt_idx].is_present()
+                        || pdpt[pdpt_idx].is_huge()
+                        || !pdpt[pdpt_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                    {
+                        continue;
+                    }
+                    let pd_frame = pdpt[pdpt_idx].frame().unwrap();
+                    let pd = &*(pd_frame.start_address().as_ptr::<PageTable>());
+
+                    for pd_idx in 0..512usize {
+                        if !pd[pd_idx].is_present()
+                            || pd[pd_idx].is_huge()
+                            || !pd[pd_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                        {
+                            continue;
+                        }
+                        let pt_frame = pd[pd_idx].frame().unwrap();
+                        let pt = &*(pt_frame.start_address().as_ptr::<PageTable>());
+
+                        for pt_idx in 0..512usize {
+                            if !pt[pt_idx].is_present()
+                                || !pt[pt_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                            {
+                                continue;
+                            }
+                            let vaddr = ((pml4_idx as u64) << 39)
+                                | ((pdpt_idx as u64) << 30)
+                                | ((pd_idx as u64) << 21)
+                                | ((pt_idx as u64) << 12);
+                            // Skip kernel low memory (< 4 MiB), shared/borrowed frames (SHM),
+                            // and framebuffer MMIO aperture (0x5000_0000_0000).
+                            if vaddr >= 0x0040_0000
+                                && !pt[pt_idx].flags().contains(PageTableFlags::SHARED)
+                                && (vaddr < crate::graphics::USER_FB_MAP_VADDR
+                                    || vaddr >= crate::graphics::USER_FB_MAP_VADDR + 0x0100_0000_0000)
+                            {
+                                if let Some(leaf_frame) = pt[pt_idx].frame() {
+                                    super::dealloc_frame(leaf_frame);
+                                }
+                            }
+                        }
+                        super::dealloc_frame(pt_frame);
+                    }
+                    super::dealloc_frame(pd_frame);
+                }
+                super::dealloc_frame(pdpt_frame);
+            }
+        }
+
+        super::dealloc_frame(self.pml4_frame);
     }
 }

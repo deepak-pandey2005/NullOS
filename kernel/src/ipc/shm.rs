@@ -55,6 +55,7 @@ impl SharedMemorySegment {
         let flags = PageTableFlags::PRESENT
             | PageTableFlags::WRITABLE
             | PageTableFlags::USER_ACCESSIBLE
+            | PageTableFlags::SHARED
             | PageTableFlags::NO_EXECUTE;
 
         for (i, frame) in self.frames.iter().enumerate() {
@@ -173,6 +174,7 @@ pub fn shmat_current(id: ShmId, vaddr: VirtAddr) -> Result<usize, &'static str> 
     let flags = PageTableFlags::PRESENT
         | PageTableFlags::WRITABLE
         | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::SHARED
         | PageTableFlags::NO_EXECUTE;
     for (i, frame) in seg.frames.iter().enumerate() {
         let page = Page::containing_address(VirtAddr::new(vaddr.as_u64() + (i as u64) * PAGE_SIZE_4K));

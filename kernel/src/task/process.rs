@@ -111,6 +111,8 @@ pub struct Process {
     pub address_space: AddressSpace,
     /// POSIX file descriptor table mapping integer FDs to VFS file descriptions.
     pub fd_table: crate::fs::fd::FileDescriptorTable,
+    /// Current working directory.
+    pub cwd: String,
     /// Exit status code recorded upon termination.
     pub exit_code: Option<i32>,
 }
@@ -130,6 +132,7 @@ impl Process {
             threads: Vec::new(),
             address_space,
             fd_table: crate::fs::fd::FileDescriptorTable::new(),
+            cwd: String::from("/"),
             exit_code: None,
         })
     }
@@ -200,10 +203,36 @@ pub fn create_process(name: &str, parent_pid: Option<ProcessId>) -> Result<Proce
     Ok(pid)
 }
 
+fn reparent_children_to_init(table: &mut ProcessTable, pid: ProcessId) {
+    if pid == ProcessId::INIT {
+        return;
+    }
+    let orphans = match table.get_mut(pid) {
+        Some(proc) => core::mem::take(&mut proc.children),
+        None => return,
+    };
+    if orphans.is_empty() {
+        return;
+    }
+    for &child_pid in &orphans {
+        if let Some(child) = table.get_mut(child_pid) {
+            child.parent_pid = Some(ProcessId::INIT);
+        }
+    }
+    if let Some(init) = table.get_mut(ProcessId::INIT) {
+        for child_pid in orphans {
+            if !init.children.contains(&child_pid) {
+                init.children.push(child_pid);
+            }
+        }
+    }
+}
+
 /// Marks a process as exited (Zombie state) and stores its exit code.
 pub fn exit_process(pid: ProcessId, exit_code: i32) {
     {
         let mut table = PROCESS_TABLE.lock();
+        reparent_children_to_init(&mut table, pid);
         if let Some(proc) = table.get_mut(pid) {
             println!("[PROCESS] Process #{} \"{}\" exited with code: {}. Transitioning to Zombie state.",
                 pid.0, proc.name, exit_code
@@ -221,6 +250,10 @@ pub fn kill_process(pid: ProcessId, signal: i32) -> Result<(), &'static str> {
         return Err("Cannot kill init process (PID 1)");
     }
     let mut table = PROCESS_TABLE.lock();
+    if table.get(pid).is_none() {
+        return Err("Process not found");
+    }
+    reparent_children_to_init(&mut table, pid);
     if let Some(proc) = table.get_mut(pid) {
         println!("[PROCESS] Terminating process #{} \"{}\" with signal {}", pid.0, proc.name, signal);
         proc.state = ProcessState::Zombie(signal);
@@ -449,17 +482,17 @@ pub fn execute_user_elf(name: &str, elf_bytes: &[u8]) -> Result<i32, &'static st
                 *stack_u64.add(idx) = 0; idx += 1; // argv end
                 *stack_u64.add(idx) = 0; idx += 1; // envp end
 
-                // AT_PHDR (3) = 0x400040 (0x400000 + 64)
+                // AT_PHDR (3)
                 *stack_u64.add(idx) = 3; idx += 1;
-                *stack_u64.add(idx) = 0x400040; idx += 1;
+                *stack_u64.add(idx) = loaded_elf.phdr_vaddr; idx += 1;
 
-                // AT_PHENT (4) = 56
+                // AT_PHENT (4)
                 *stack_u64.add(idx) = 4; idx += 1;
-                *stack_u64.add(idx) = 56; idx += 1;
+                *stack_u64.add(idx) = loaded_elf.phent; idx += 1;
 
-                // AT_PHNUM (5) = 8
+                // AT_PHNUM (5)
                 *stack_u64.add(idx) = 5; idx += 1;
-                *stack_u64.add(idx) = 8; idx += 1;
+                *stack_u64.add(idx) = loaded_elf.phnum; idx += 1;
 
                 // AT_PAGESZ (6) = 4096
                 *stack_u64.add(idx) = 6; idx += 1;
@@ -557,11 +590,11 @@ pub fn fork_current_process() -> Result<u64, i64> {
 
     let (child_pid, child_cr3, child_name) = {
         let mut table = PROCESS_TABLE.lock();
-        let (child_as, child_fds, child_name) = {
+        let (child_as, child_fds, child_name, child_cwd) = {
             let parent = table.get(parent_pid).ok_or(-3i64)?;
             let as_clone = parent.address_space.clone_user().map_err(|_| -12i64)?;
             let fds_clone = parent.fd_table.clone_table();
-            (as_clone, fds_clone, parent.name.clone())
+            (as_clone, fds_clone, parent.name.clone(), parent.cwd.clone())
         };
 
         let child_pid = allocate_pid();
@@ -575,6 +608,7 @@ pub fn fork_current_process() -> Result<u64, i64> {
             threads: Vec::new(),
             children: Vec::new(),
             fd_table: child_fds,
+            cwd: child_cwd,
             exit_code: None,
         };
         child.state = ProcessState::Running;
@@ -619,16 +653,138 @@ pub fn execve_current_process(
     if elf_bytes.len() < 4 || &elf_bytes[0..4] != b"\x7fELF" {
         return Err(-8i64); // -ENOEXEC
     }
+    super::elf::validate_user_elf_headers(&elf_bytes).map_err(|_| -8i64)?;
 
     let pid = super::syscall::current_pid();
+    let (old_cr3_frame, _) = crate::memory::paging::x86::read_cr3();
     let new_as = AddressSpace::new().map_err(|_| -12i64)?;
     let new_cr3 = new_as.pml4_frame().start_address().as_u64();
 
-    // Switch to the new address space and update current thread's CR3
+    // Activate the new address space temporarily to load ELF and build the user stack.
+    // Do NOT replace proc.address_space or scheduler CR3 until loading succeeds.
     unsafe {
         new_as.activate();
     }
+
+    let load_result: Result<(u64, u64), i64> = (|| {
+        let loaded_elf = super::elf::load_user_elf(&elf_bytes).map_err(|_| -8i64)?;
+
+        // Map fresh 64 KiB user stack at 0x7000_0000 .. 0x7001_0000
+        const USER_STACK_PAGES: u64 = 16;
+        let mut top_frame_ptr: *mut u8 = core::ptr::null_mut();
+        for i in 0..USER_STACK_PAGES {
+            let user_stack_vaddr = crate::memory::VirtAddr::new(0x7000_0000 + i * 4096);
+            let stack_page = crate::memory::Page::containing_address(user_stack_vaddr);
+            let stack_frame = crate::memory::alloc_frame().ok_or(-12i64)?;
+            crate::memory::paging::map_page(
+                stack_page,
+                stack_frame,
+                crate::memory::PageTableFlags::PRESENT
+                    | crate::memory::PageTableFlags::WRITABLE
+                    | crate::memory::PageTableFlags::USER_ACCESSIBLE
+                    | crate::memory::PageTableFlags::NO_EXECUTE,
+            )
+            .map_err(|_| {
+                crate::memory::dealloc_frame(stack_frame);
+                -12i64
+            })?;
+            unsafe {
+                core::ptr::write_bytes(stack_frame.start_address().as_mut_ptr::<u8>(), 0, 4096);
+            }
+            if i == USER_STACK_PAGES - 1 {
+                top_frame_ptr = stack_frame.start_address().as_mut_ptr::<u8>();
+            }
+        }
+
+        // Build SysV AMD64 initial stack (strings at top of page, pointers/auxv below)
+        let mut str_cursor: usize = 4096;
+        let mut argv_vaddrs = Vec::with_capacity(argv.len());
+        let mut envp_vaddrs = Vec::with_capacity(envp.len());
+        let page_vaddr_base: usize = 0x7000_0000 + 15 * 4096;
+
+        let user_stack_top = unsafe {
+            // 16 bytes for AT_RANDOM
+            str_cursor -= 16;
+            let random_vaddr = page_vaddr_base + str_cursor;
+
+            for a in argv.iter() {
+                let bytes = a.as_bytes();
+                let need = bytes.len() + 1;
+                if str_cursor < need + 512 {
+                    break;
+                }
+                str_cursor -= need;
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), top_frame_ptr.add(str_cursor), bytes.len());
+                *top_frame_ptr.add(str_cursor + bytes.len()) = 0;
+                argv_vaddrs.push((page_vaddr_base + str_cursor) as u64);
+            }
+            for e in envp.iter() {
+                let bytes = e.as_bytes();
+                let need = bytes.len() + 1;
+                if str_cursor < need + 512 {
+                    break;
+                }
+                str_cursor -= need;
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), top_frame_ptr.add(str_cursor), bytes.len());
+                *top_frame_ptr.add(str_cursor + bytes.len()) = 0;
+                envp_vaddrs.push((page_vaddr_base + str_cursor) as u64);
+            }
+
+            let u64_count = 1 + argv_vaddrs.len() + 1 + envp_vaddrs.len() + 1 + 24;
+            let frame_bytes = ((u64_count * 8) + 15) & !15;
+            let stack_offset = (str_cursor - frame_bytes) & !15;
+            let stack_u64 = top_frame_ptr.add(stack_offset) as *mut u64;
+            let mut idx = 0;
+
+            *stack_u64.add(idx) = argv_vaddrs.len() as u64; idx += 1;
+            for v in &argv_vaddrs {
+                *stack_u64.add(idx) = *v; idx += 1;
+            }
+            *stack_u64.add(idx) = 0; idx += 1;
+            for v in &envp_vaddrs {
+                *stack_u64.add(idx) = *v; idx += 1;
+            }
+            *stack_u64.add(idx) = 0; idx += 1;
+
+            // Auxv
+            *stack_u64.add(idx) = 3; idx += 1; *stack_u64.add(idx) = loaded_elf.phdr_vaddr; idx += 1;
+            *stack_u64.add(idx) = 4; idx += 1; *stack_u64.add(idx) = loaded_elf.phent; idx += 1;
+            *stack_u64.add(idx) = 5; idx += 1; *stack_u64.add(idx) = loaded_elf.phnum; idx += 1;
+            *stack_u64.add(idx) = 6; idx += 1; *stack_u64.add(idx) = 4096; idx += 1;
+            *stack_u64.add(idx) = 9; idx += 1; *stack_u64.add(idx) = loaded_elf.entry_point; idx += 1;
+            *stack_u64.add(idx) = 11; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
+            *stack_u64.add(idx) = 12; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
+            *stack_u64.add(idx) = 13; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
+            *stack_u64.add(idx) = 14; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
+            *stack_u64.add(idx) = 23; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
+            *stack_u64.add(idx) = 25; idx += 1; *stack_u64.add(idx) = random_vaddr as u64; idx += 1;
+            *stack_u64.add(idx) = 0; idx += 1; *stack_u64.add(idx) = 0;
+
+            (page_vaddr_base + stack_offset) as u64
+        };
+
+        Ok((loaded_elf.entry_point, user_stack_top))
+    })();
+
+    let (entry_point, user_stack_top) = match load_result {
+        Ok(vals) => vals,
+        Err(err) => {
+            unsafe {
+                crate::memory::paging::x86::write_cr3(old_cr3_frame);
+            }
+            drop(new_as);
+            return Err(err);
+        }
+    };
+
     super::scheduler::set_current_process_context(pid, new_cr3);
+    super::scheduler::set_current_fs_base(0);
+    unsafe {
+        crate::arch::x86_64::syscall::write_msr(
+            crate::arch::x86_64::syscall::IA32_FS_BASE_MSR,
+            0,
+        );
+    }
 
     {
         let mut table = PROCESS_TABLE.lock();
@@ -640,98 +796,8 @@ pub fn execve_current_process(
         }
     }
 
-    let loaded_elf = super::elf::load_user_elf(&elf_bytes).map_err(|_| -8i64)?;
-
-    // Map fresh 64 KiB user stack at 0x7000_0000 .. 0x7001_0000
-    const USER_STACK_PAGES: u64 = 16;
-    let mut top_frame_ptr: *mut u8 = core::ptr::null_mut();
-    for i in 0..USER_STACK_PAGES {
-        let user_stack_vaddr = crate::memory::VirtAddr::new(0x7000_0000 + i * 4096);
-        let stack_page = crate::memory::Page::containing_address(user_stack_vaddr);
-        let stack_frame = crate::memory::alloc_frame().ok_or(-12i64)?;
-        crate::memory::paging::map_page(
-            stack_page,
-            stack_frame,
-            crate::memory::PageTableFlags::PRESENT
-                | crate::memory::PageTableFlags::WRITABLE
-                | crate::memory::PageTableFlags::USER_ACCESSIBLE
-                | crate::memory::PageTableFlags::NO_EXECUTE,
-        )
-        .map_err(|_| -12i64)?;
-        unsafe {
-            core::ptr::write_bytes(stack_frame.start_address().as_mut_ptr::<u8>(), 0, 4096);
-        }
-        if i == USER_STACK_PAGES - 1 {
-            top_frame_ptr = stack_frame.start_address().as_mut_ptr::<u8>();
-        }
-    }
-
-    // Build SysV AMD64 initial stack (strings at top of page, pointers/auxv below)
-    let mut str_cursor: usize = 4096;
-    let mut argv_vaddrs = Vec::with_capacity(argv.len());
-    let mut envp_vaddrs = Vec::with_capacity(envp.len());
-    let page_vaddr_base: usize = 0x7000_0000 + 15 * 4096;
-
     unsafe {
-        // 16 bytes for AT_RANDOM
-        str_cursor -= 16;
-        let random_vaddr = page_vaddr_base + str_cursor;
-
-        for a in argv.iter() {
-            let bytes = a.as_bytes();
-            let need = bytes.len() + 1;
-            if str_cursor < need + 512 {
-                break;
-            }
-            str_cursor -= need;
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), top_frame_ptr.add(str_cursor), bytes.len());
-            *top_frame_ptr.add(str_cursor + bytes.len()) = 0;
-            argv_vaddrs.push((page_vaddr_base + str_cursor) as u64);
-        }
-        for e in envp.iter() {
-            let bytes = e.as_bytes();
-            let need = bytes.len() + 1;
-            if str_cursor < need + 512 {
-                break;
-            }
-            str_cursor -= need;
-            core::ptr::copy_nonoverlapping(bytes.as_ptr(), top_frame_ptr.add(str_cursor), bytes.len());
-            *top_frame_ptr.add(str_cursor + bytes.len()) = 0;
-            envp_vaddrs.push((page_vaddr_base + str_cursor) as u64);
-        }
-
-        let u64_count = 1 + argv_vaddrs.len() + 1 + envp_vaddrs.len() + 1 + 22;
-        let frame_bytes = ((u64_count * 8) + 15) & !15;
-        let stack_offset = (str_cursor - frame_bytes) & !15;
-        let stack_u64 = top_frame_ptr.add(stack_offset) as *mut u64;
-        let mut idx = 0;
-
-        *stack_u64.add(idx) = argv_vaddrs.len() as u64; idx += 1;
-        for v in &argv_vaddrs {
-            *stack_u64.add(idx) = *v; idx += 1;
-        }
-        *stack_u64.add(idx) = 0; idx += 1;
-        for v in &envp_vaddrs {
-            *stack_u64.add(idx) = *v; idx += 1;
-        }
-        *stack_u64.add(idx) = 0; idx += 1;
-
-        // Auxv
-        *stack_u64.add(idx) = 3; idx += 1; *stack_u64.add(idx) = 0x400040; idx += 1;
-        *stack_u64.add(idx) = 4; idx += 1; *stack_u64.add(idx) = 56; idx += 1;
-        *stack_u64.add(idx) = 5; idx += 1; *stack_u64.add(idx) = 8; idx += 1;
-        *stack_u64.add(idx) = 6; idx += 1; *stack_u64.add(idx) = 4096; idx += 1;
-        *stack_u64.add(idx) = 9; idx += 1; *stack_u64.add(idx) = loaded_elf.entry_point; idx += 1;
-        *stack_u64.add(idx) = 11; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
-        *stack_u64.add(idx) = 12; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
-        *stack_u64.add(idx) = 13; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
-        *stack_u64.add(idx) = 14; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
-        *stack_u64.add(idx) = 23; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
-        *stack_u64.add(idx) = 25; idx += 1; *stack_u64.add(idx) = random_vaddr as u64; idx += 1;
-        *stack_u64.add(idx) = 0; idx += 1; *stack_u64.add(idx) = 0;
-
-        let user_stack_top = (page_vaddr_base + stack_offset) as u64;
-        crate::arch::x86_64::syscall::enter_user_mode(loaded_elf.entry_point, user_stack_top);
+        crate::arch::x86_64::syscall::enter_user_mode(entry_point, user_stack_top);
     }
 }
 

@@ -116,6 +116,119 @@ pub fn run() -> SuiteCounts {
     }
     check!(*lock.lock() == 300, "Spinlock mutual exclusion arithmetic");
 
+    // 8. AddressSpace::new / map_page / clone_user / Drop frame conservation & SHARED flag safety
+    if let Some(before) = mem_stats() {
+        let mut ok = true;
+        {
+            if let Ok(as1) = crate::memory::AddressSpace::new() {
+                let mut kpt = as1.page_table();
+                let flags = crate::memory::PageTableFlags::PRESENT
+                    | crate::memory::PageTableFlags::WRITABLE
+                    | crate::memory::PageTableFlags::USER_ACCESSIBLE;
+                for vaddr in [0x0040_2000u64, 0x6000_0000u64, 0x7000_f000u64] {
+                    if let Some(f) = alloc_frame() {
+                        if kpt.map_page(
+                            crate::memory::Page::containing_address(crate::memory::VirtAddr::new(vaddr)),
+                            f,
+                            flags,
+                        ).is_err() {
+                            dealloc_frame(f);
+                            ok = false;
+                        }
+                    } else {
+                        ok = false;
+                    }
+                }
+                if let Ok(as2) = as1.clone_user() {
+                    drop(as2);
+                } else {
+                    ok = false;
+                }
+            } else {
+                ok = false;
+            }
+        }
+        if let Some(after) = mem_stats() {
+            check!(ok && after.free_frames == before.free_frames, "AddressSpace new/map/clone_user/Drop frame conservation");
+        } else {
+            failed += 1;
+        }
+    } else {
+        failed += 1;
+    }
+
+    // 9. AddressSpace::drop must not free PageTableFlags::SHARED leaf frames (SHM)
+    if let Some(before) = mem_stats() {
+        if let Some(shared_frame) = alloc_frame() {
+            let shared_flags = crate::memory::PageTableFlags::PRESENT
+                | crate::memory::PageTableFlags::WRITABLE
+                | crate::memory::PageTableFlags::USER_ACCESSIBLE
+                | crate::memory::PageTableFlags::SHARED;
+            let page = crate::memory::Page::containing_address(crate::memory::VirtAddr::new(0x6001_0000));
+            let mut mapped_ok = true;
+            if let Ok(as1) = crate::memory::AddressSpace::new() {
+                if as1.page_table().map_page(page, shared_frame, shared_flags).is_err() {
+                    mapped_ok = false;
+                }
+                if let Ok(as2) = as1.clone_user() {
+                    drop(as2);
+                } else {
+                    mapped_ok = false;
+                }
+                drop(as1);
+            } else {
+                mapped_ok = false;
+            }
+            let mid = mem_stats().map(|s| s.free_frames).unwrap_or(0);
+            let not_freed_by_drop = mid == before.free_frames - 1;
+            dealloc_frame(shared_frame);
+            let end = mem_stats().map(|s| s.free_frames).unwrap_or(0);
+            check!(mapped_ok && not_freed_by_drop && end == before.free_frames, "AddressSpace::drop preserves SHARED frames");
+        } else {
+            failed += 1;
+        }
+    } else {
+        failed += 1;
+    }
+
+    // 10. execve_current_process failure rollback preserves CR3 & frames
+    {
+        let (cr3_before, _) = crate::memory::paging::x86::read_cr3();
+        let res_missing = crate::task::process::execve_current_process("/__no_such_elf__", &[], &[]);
+        let (cr3_after, _) = crate::memory::paging::x86::read_cr3();
+        check!(res_missing == Err(-2) && cr3_before == cr3_after, "execve ENOENT rollback preserves CR3");
+    }
+
+    // 11. exit_process reparents surviving children to INIT
+    {
+        let reparent_ok = if let Ok(p_pid) = crate::task::process::create_process("m42_parent", None) {
+            if let Ok(c_pid) = crate::task::process::create_process("m42_child", Some(p_pid)) {
+                crate::task::process::exit_process(p_pid, 0);
+                let mut table = crate::task::process::PROCESS_TABLE.lock();
+                let child_reparented = table
+                    .get(c_pid)
+                    .map(|c| c.parent_pid == Some(crate::task::process::ProcessId::INIT))
+                    .unwrap_or(false);
+                let parent_cleared = table
+                    .get(p_pid)
+                    .map(|p| p.children.is_empty())
+                    .unwrap_or(false);
+                if let Some(init) = table.get_mut(crate::task::process::ProcessId::INIT) {
+                    init.children.retain(|&id| id != c_pid);
+                }
+                table.remove(c_pid);
+                table.remove(p_pid);
+                child_reparented && parent_cleared
+            } else {
+                crate::task::process::PROCESS_TABLE.lock().remove(p_pid);
+                false
+            }
+        } else {
+            false
+        };
+        check!(reparent_ok, "exit_process reparents surviving children to INIT");
+    }
+
     crate::println!("[M42/UNIT] Completed: passed={}, failed={}", passed, failed);
     SuiteCounts::record(passed, failed)
 }

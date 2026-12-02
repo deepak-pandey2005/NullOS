@@ -348,15 +348,75 @@ fn syscall_dispatcher_inner(
         79 => {
             let buf_ptr = a1 as *mut u8;
             let size = a2 as usize;
-            if !buf_ptr.is_null() && size >= 2 && crate::security::validate_user_buffer(buf_ptr, 2).is_ok() {
-                unsafe {
-                    *buf_ptr = b'/';
-                    *buf_ptr.add(1) = 0;
-                }
-                buf_ptr as u64
-            } else {
-                (-14i64) as u64
+            let cwd = {
+                let cur_pid = current_pid();
+                let table = super::process::PROCESS_TABLE.lock();
+                table
+                    .get(cur_pid)
+                    .map(|p| p.cwd.clone())
+                    .unwrap_or_else(|| alloc::string::String::from("/"))
+            };
+            let bytes = cwd.as_bytes();
+            if buf_ptr.is_null() || size <= bytes.len() || crate::security::validate_user_buffer(buf_ptr, bytes.len() + 1).is_err() {
+                return (-34i64) as u64; // -ERANGE
             }
+            unsafe {
+                core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, bytes.len());
+                *buf_ptr.add(bytes.len()) = 0;
+            }
+            buf_ptr as u64
+        }
+        // Linux chdir (80)
+        80 => {
+            let path_ptr = a1 as *const u8;
+            let raw = match crate::security::copy_str_from_user(path_ptr, 256) {
+                Ok(p) => p,
+                Err(_) => return (-14i64) as u64,
+            };
+            let cur_pid = current_pid();
+            let base = {
+                let table = super::process::PROCESS_TABLE.lock();
+                table
+                    .get(cur_pid)
+                    .map(|p| p.cwd.clone())
+                    .unwrap_or_else(|| alloc::string::String::from("/"))
+            };
+            let combined = if raw.starts_with('/') {
+                raw
+            } else if base == "/" {
+                alloc::format!("/{}", raw)
+            } else {
+                alloc::format!("{}/{}", base, raw)
+            };
+            let clean = crate::fs::vfs::clean_path(&combined);
+            match crate::fs::vfs::VFS.resolve_path(&clean) {
+                Ok(inode) => {
+                    if inode.stat().file_type != crate::fs::vfs::FileType::Directory {
+                        return (-20i64) as u64; // -ENOTDIR
+                    }
+                    if let Some(proc) = super::process::PROCESS_TABLE.lock().get_mut(cur_pid) {
+                        proc.cwd = clean;
+                    }
+                    0
+                }
+                Err(_) => (-2i64) as u64, // -ENOENT
+            }
+        }
+        // Linux sysinfo (99)
+        99 => {
+            let info_ptr = a1 as *mut u8;
+            if info_ptr.is_null() || crate::security::validate_user_buffer(info_ptr, 112).is_err() {
+                return (-14i64) as u64;
+            }
+            unsafe {
+                core::ptr::write_bytes(info_ptr, 0, 112);
+                *(info_ptr as *mut i64) = (crate::arch::x86_64::apic::get_ticks() / 100) as i64; // uptime
+                *(info_ptr.add(32) as *mut u64) = 512 * 1024 * 1024; // totalram
+                *(info_ptr.add(40) as *mut u64) = 400 * 1024 * 1024; // freeram
+                *(info_ptr.add(80) as *mut u16) = super::process::process_count() as u16; // procs
+                *(info_ptr.add(104) as *mut u32) = 1; // mem_unit
+            }
+            0
         }
         // Linux getppid (110)
         110 => {
@@ -648,6 +708,12 @@ fn syscall_dispatcher_inner(
                             break;
                         }
                         super::yield_now();
+                        // Halt CPU briefly until next IRQ (timer/keyboard/serial) so idle shell
+                        // does not peg host CPU at 100% and starve QEMU keyboard event handling.
+                        // Re-disable interrupts immediately after wake so syscall exit runs with IF=0.
+                        unsafe {
+                            core::arch::asm!("sti; hlt; cli", options(nomem, nostack));
+                        }
                     }
                 }
                 return read_bytes as u64;
@@ -2176,17 +2242,19 @@ pub fn run_user_mode_self_test() {
 
     let fault_page = Page::containing_address(VirtAddr::new(USER_FAULT_CODE_VADDR));
     let fault_frame = crate::memory::alloc_frame().expect("Out of memory for fault code");
-    crate::memory::paging::map_page(
-        fault_page,
-        fault_frame,
-        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
-    )
-    .expect("Failed to map fault code page");
+    proc_address_space
+        .page_table()
+        .map_page(
+            fault_page,
+            fault_frame,
+            PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+        )
+        .expect("Failed to map fault code page");
 
     unsafe {
         core::ptr::copy_nonoverlapping(
             fault_code_start as *const u8,
-            USER_FAULT_CODE_VADDR as *mut u8,
+            fault_frame.start_address().as_mut_ptr::<u8>(),
             fault_code_len,
         );
     }
@@ -2203,7 +2271,9 @@ pub fn run_user_mode_self_test() {
         super::yield_now();
     }
 
-    let _ = crate::memory::paging::unmap_page(fault_page);
+    if let Ok(frame) = proc_address_space.page_table().unmap_page(fault_page) {
+        crate::memory::dealloc_frame(frame);
+    }
 
     // Restore baseline kernel PML4 before continuing kernel initialization
     if let Some(k_frame) = crate::memory::paging::kernel_pml4_frame() {

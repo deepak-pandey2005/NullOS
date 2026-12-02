@@ -116,6 +116,12 @@ pub struct LoadedUserElf {
     pub load_base: u64,
     /// Total virtual memory span consumed by mapped segments.
     pub total_memory_size: u64,
+    /// Virtual address of the ELF program header table in memory (`AT_PHDR`).
+    pub phdr_vaddr: u64,
+    /// Size of a single program header entry in bytes (`AT_PHENT`).
+    pub phent: u64,
+    /// Number of program header entries (`AT_PHNUM`).
+    pub phnum: u64,
 }
 
 /// Parses and validates ELF64 user executable headers and Program Header bounds without mapping pages.
@@ -212,6 +218,7 @@ pub fn load_user_elf(elf_data: &[u8]) -> Result<LoadedUserElf, &'static str> {
 
     let mut min_vaddr = u64::MAX;
     let mut max_vaddr = 0u64;
+    let mut phdr_vaddr: Option<u64> = None;
 
     for i in 0..ph_count {
         let entry_offset = ph_offset + i * ph_size;
@@ -224,6 +231,13 @@ pub fn load_user_elf(elf_data: &[u8]) -> Result<LoadedUserElf, &'static str> {
             } else {
                 ph.p_vaddr
             };
+
+            if phdr_vaddr.is_none()
+                && header.e_phoff >= ph.p_offset
+                && header.e_phoff < ph.p_offset.saturating_add(ph.p_filesz)
+            {
+                phdr_vaddr = Some(seg_vaddr + (header.e_phoff - ph.p_offset));
+            }
 
             // Verify address is in canonical user space (< 128 TiB)
             if seg_vaddr == 0 || seg_vaddr >= 0x0000_8000_0000_0000 {
@@ -312,10 +326,14 @@ pub fn load_user_elf(elf_data: &[u8]) -> Result<LoadedUserElf, &'static str> {
         header.e_entry
     };
 
+    let resolved_load_base = if min_vaddr != u64::MAX { min_vaddr } else { 0 };
     Ok(LoadedUserElf {
         entry_point: resolved_entry,
-        load_base: if min_vaddr != u64::MAX { min_vaddr } else { 0 },
+        load_base: resolved_load_base,
         total_memory_size: if max_vaddr > min_vaddr { max_vaddr - min_vaddr } else { 0 },
+        phdr_vaddr: phdr_vaddr.unwrap_or_else(|| resolved_load_base.saturating_add(header.e_phoff)),
+        phent: header.e_phentsize as u64,
+        phnum: header.e_phnum as u64,
     })
 }
 

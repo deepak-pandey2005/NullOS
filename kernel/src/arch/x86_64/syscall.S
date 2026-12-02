@@ -87,6 +87,7 @@ syscall_entry:
     pop %r13
     pop %r14
     pop %r15
+    cli               /* Ensure IF=0 across user RSP restore and sysretq */
     pop %rcx          /* User RIP restored to %rcx for hardware sysretq */
     pop %r11          /* User RFLAGS restored to %r11 for hardware sysretq */
     pop %rsp          /* User %rsp restored directly */
@@ -114,6 +115,7 @@ fork_child_return:
     pop %r13
     pop %r14
     pop %r15
+    cli
     pop %rcx
     pop %r11
     pop %rsp

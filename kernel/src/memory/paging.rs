@@ -75,6 +75,8 @@ impl PageTableFlags {
     pub const HUGE_PAGE: Self = Self(1 << 7);
     /// Bit 8: Global page (not flushed from TLB across CR3 reloads if CR4.PGE=1).
     pub const GLOBAL: Self = Self(1 << 8);
+    /// Bit 9 (OS-available): Shared/borrowed leaf frame not owned by a single AddressSpace.
+    pub const SHARED: Self = Self(1 << 9);
     /// Bit 63: No-Execute bit (instruction fetches trigger `#PF` if IA32_EFER.NXE=1).
     pub const NO_EXECUTE: Self = Self(1 << 63);
 
@@ -378,10 +380,30 @@ impl KernelPageTable {
 
         // 1. Traverse or allocate PDPT
         let pdpt_frame = if pml4[pml4_idx].is_present() {
-            if flags.contains(PageTableFlags::USER_ACCESSIBLE) {
-                pml4[pml4_idx].add_flags(PageTableFlags::USER_ACCESSIBLE);
+            if flags.contains(PageTableFlags::USER_ACCESSIBLE)
+                && !pml4[pml4_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                && !pml4[pml4_idx].is_huge()
+            {
+                let old_frame = pml4[pml4_idx].frame().unwrap();
+                let new_frame = super::alloc_frame().ok_or("Out of memory cloning PDPT")?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        old_frame.start_address().as_ptr::<u8>(),
+                        new_frame.start_address().as_mut_ptr::<u8>(),
+                        PAGE_SIZE_4K as usize,
+                    );
+                }
+                pml4[pml4_idx].set_entry(
+                    new_frame,
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+                );
+                new_frame
+            } else {
+                if flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                    pml4[pml4_idx].add_flags(PageTableFlags::USER_ACCESSIBLE);
+                }
+                pml4[pml4_idx].frame().unwrap()
             }
-            pml4[pml4_idx].frame().unwrap()
         } else {
             let new_frame = super::alloc_frame().ok_or("Out of memory for PDPT")?;
             unsafe {
@@ -397,10 +419,30 @@ impl KernelPageTable {
         // 2. Traverse or allocate PD
         let pdpt = unsafe { &mut *(pdpt_frame.start_address().as_mut_ptr::<PageTable>()) };
         let pd_frame = if pdpt[pdpt_idx].is_present() {
-            if flags.contains(PageTableFlags::USER_ACCESSIBLE) {
-                pdpt[pdpt_idx].add_flags(PageTableFlags::USER_ACCESSIBLE);
+            if flags.contains(PageTableFlags::USER_ACCESSIBLE)
+                && !pdpt[pdpt_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                && !pdpt[pdpt_idx].is_huge()
+            {
+                let old_frame = pdpt[pdpt_idx].frame().unwrap();
+                let new_frame = super::alloc_frame().ok_or("Out of memory cloning PD")?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        old_frame.start_address().as_ptr::<u8>(),
+                        new_frame.start_address().as_mut_ptr::<u8>(),
+                        PAGE_SIZE_4K as usize,
+                    );
+                }
+                pdpt[pdpt_idx].set_entry(
+                    new_frame,
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+                );
+                new_frame
+            } else {
+                if flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                    pdpt[pdpt_idx].add_flags(PageTableFlags::USER_ACCESSIBLE);
+                }
+                pdpt[pdpt_idx].frame().unwrap()
             }
-            pdpt[pdpt_idx].frame().unwrap()
         } else {
             let new_frame = super::alloc_frame().ok_or("Out of memory for PD")?;
             unsafe {
@@ -416,10 +458,30 @@ impl KernelPageTable {
         // 3. Traverse or allocate PT
         let pd = unsafe { &mut *(pd_frame.start_address().as_mut_ptr::<PageTable>()) };
         let pt_frame = if pd[pd_idx].is_present() {
-            if flags.contains(PageTableFlags::USER_ACCESSIBLE) {
-                pd[pd_idx].add_flags(PageTableFlags::USER_ACCESSIBLE);
+            if flags.contains(PageTableFlags::USER_ACCESSIBLE)
+                && !pd[pd_idx].flags().contains(PageTableFlags::USER_ACCESSIBLE)
+                && !pd[pd_idx].is_huge()
+            {
+                let old_frame = pd[pd_idx].frame().unwrap();
+                let new_frame = super::alloc_frame().ok_or("Out of memory cloning PT")?;
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        old_frame.start_address().as_ptr::<u8>(),
+                        new_frame.start_address().as_mut_ptr::<u8>(),
+                        PAGE_SIZE_4K as usize,
+                    );
+                }
+                pd[pd_idx].set_entry(
+                    new_frame,
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE,
+                );
+                new_frame
+            } else {
+                if flags.contains(PageTableFlags::USER_ACCESSIBLE) {
+                    pd[pd_idx].add_flags(PageTableFlags::USER_ACCESSIBLE);
+                }
+                pd[pd_idx].frame().unwrap()
             }
-            pd[pd_idx].frame().unwrap()
         } else {
             let new_frame = super::alloc_frame().ok_or("Out of memory for PT")?;
             unsafe {
