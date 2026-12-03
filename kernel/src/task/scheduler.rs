@@ -526,6 +526,61 @@ pub fn spawn_user(
     id
 }
 
+/// Terminates and deschedules all non-current threads belonging to `pid`.
+///
+/// Moves matching threads from `ready_queue`, `sleeping_queue`, and `blocked_threads`
+/// into `dead_threads` so they cannot continue executing or reading console input
+/// after their process is marked `Zombie` / reaped.
+pub fn terminate_process_threads(pid: super::process::ProcessId) {
+    let _irq = IrqRestoreGuard::disable();
+    let mut guard = SCHEDULER.lock();
+    let sched = match guard.as_mut() {
+        Some(s) => s,
+        None => return,
+    };
+
+    let mut i = 0;
+    while i < sched.ready_queue.len() {
+        if sched.ready_queue[i].process_id == Some(pid) {
+            if let Some(mut t) = sched.ready_queue.remove(i) {
+                t.state = ThreadState::Terminated;
+                sched.dead_threads.push(t);
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut i = 0;
+    while i < sched.sleeping_queue.len() {
+        if sched.sleeping_queue[i].process_id == Some(pid) {
+            let mut t = sched.sleeping_queue.swap_remove(i);
+            t.state = ThreadState::Terminated;
+            sched.dead_threads.push(t);
+        } else {
+            i += 1;
+        }
+    }
+
+    let blocked_ids: Vec<ThreadId> = sched
+        .blocked_threads
+        .iter()
+        .filter_map(|(&tid, t)| {
+            if t.process_id == Some(pid) {
+                Some(tid)
+            } else {
+                None
+            }
+        })
+        .collect();
+    for tid in blocked_ids {
+        if let Some(mut t) = sched.blocked_threads.remove(&tid) {
+            t.state = ThreadState::Terminated;
+            sched.dead_threads.push(t);
+        }
+    }
+}
+
 /// Terminates the current thread cleanly.
 pub fn exit() -> ! {
     crate::sync::disable_interrupts();

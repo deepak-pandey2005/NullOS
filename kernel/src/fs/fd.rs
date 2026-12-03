@@ -85,15 +85,15 @@ impl FileDescriptor {
                 return Err(FsError::WouldBlock);
             }
         }
-        let mut offset = self.offset.lock();
-        let bytes_read = self.inode.read_at(*offset, buf)?;
+        let cur_offset = *self.offset.lock();
+        let bytes_read = self.inode.read_at(cur_offset, buf)?;
         if bytes_read == 0 && self.flags.nonblock && !buf.is_empty() {
             let p = self.inode.poll();
             if (p & crate::fs::vfs::POLLIN) == 0 {
                 return Err(FsError::WouldBlock);
             }
         }
-        *offset += bytes_read;
+        *self.offset.lock() = cur_offset + bytes_read;
         Ok(bytes_read)
     }
 
@@ -114,14 +114,13 @@ impl FileDescriptor {
                 return Err(FsError::WouldBlock);
             }
         }
-        let mut offset = self.offset.lock();
         let write_pos = if self.flags.append {
             self.inode.stat().size
         } else {
-            *offset
+            *self.offset.lock()
         };
         let bytes_written = self.inode.write_at(write_pos, buf)?;
-        *offset = write_pos + bytes_written;
+        *self.offset.lock() = write_pos + bytes_written;
         Ok(bytes_written)
     }
 

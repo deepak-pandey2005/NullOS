@@ -419,6 +419,20 @@ impl Inode for ConsoleDevice {
         }
         let mut read_bytes = 0;
         while read_bytes < buf.len() {
+            let cur_pid = crate::task::syscall::current_pid();
+            let proc_terminated = {
+                let table = crate::task::process::PROCESS_TABLE.lock();
+                table.get(cur_pid).map_or(true, |p| {
+                    matches!(
+                        p.state,
+                        crate::task::process::ProcessState::Zombie(_)
+                            | crate::task::process::ProcessState::Terminated
+                    )
+                })
+            };
+            if proc_terminated {
+                crate::task::exit();
+            }
             crate::drivers::usb::poll_inputs_try();
             let ch = if let Some(c) = crate::drivers::usb::read_char() {
                 if (c as u32) <= 0xFF { Some(c as u8) } else { continue; }

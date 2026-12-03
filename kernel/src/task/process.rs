@@ -302,9 +302,6 @@ pub fn waitpid(parent_pid: ProcessId, target: Option<ProcessId>) -> Result<(Proc
                 // Children exist, but none have exited yet. Check for Ctrl+C (SIGINT) on console
                 // (never from init PID 1, which supervises the top-level shell).
                 if parent_pid != ProcessId::INIT && crate::fs::initramfs::console_try_consume_sigint() {
-                    if crate::fs::initramfs::console_echo_enabled() {
-                        crate::print!("^C\n");
-                    }
                     let matching: Vec<ProcessId> = table
                         .get(parent_pid)
                         .map(|p| {
@@ -315,7 +312,7 @@ pub fn waitpid(parent_pid: ProcessId, target: Option<ProcessId>) -> Result<(Proc
                                 .collect()
                         })
                         .unwrap_or_default();
-                    for cid in matching {
+                    for &cid in &matching {
                         reparent_children_to_init(&mut table, cid);
                         if let Some(child) = table.get_mut(cid) {
                             if !matches!(child.state, ProcessState::Zombie(_) | ProcessState::Terminated) {
@@ -323,6 +320,13 @@ pub fn waitpid(parent_pid: ProcessId, target: Option<ProcessId>) -> Result<(Proc
                                 child.exit_code = Some(130);
                             }
                         }
+                    }
+                    drop(table);
+                    if crate::fs::initramfs::console_echo_enabled() {
+                        crate::print!("^C\n");
+                    }
+                    for cid in matching {
+                        super::scheduler::terminate_process_threads(cid);
                     }
                     continue;
                 }
