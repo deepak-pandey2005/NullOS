@@ -242,7 +242,11 @@ impl Inode for RamDirectory {
 
         let new_node: Arc<dyn Inode> = match file_type {
             FileType::File => Arc::new(RamFile::new(&[], 0o644)),
-            FileType::Directory => Arc::new(RamDirectory::new(0o755)),
+            FileType::Directory => {
+                let dir = Arc::new(RamDirectory::new(0o755));
+                self.dirs.lock().insert(name.to_string(), dir.clone());
+                dir
+            }
             _ => return Err(FsError::Unsupported),
         };
 
