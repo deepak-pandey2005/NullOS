@@ -84,6 +84,9 @@ pub fn run_self_tests() {
     println!(" [USB] Running Milestone 31 USB & xHCI Self-Tests ");
     println!("--------------------------------------------------");
 
+    hid::run_hid_self_tests();
+    println!("[USB] HID keyboard report decoding self-tests passed!");
+
     let guard = XHCI.lock();
     let controller = match guard.as_ref() {
         Some(c) => c,

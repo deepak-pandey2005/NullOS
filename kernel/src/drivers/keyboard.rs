@@ -431,24 +431,22 @@ pub static KEYBOARD: Spinlock<KeyboardState> = Spinlock::new(KeyboardState::new(
 /// Global RX ring buffer for decoded PS/2 keyboard characters.
 pub static KBD_RX_RING: Spinlock<CharRing<256>> = Spinlock::new(CharRing::new());
 
-/// Checks if an unread byte is pending in the PS/2 controller output buffer.
+/// Checks if an unread keyboard byte is pending in the PS/2 controller output buffer
+/// (excluding auxiliary mouse bytes where bit 5 `0x20` is set).
 #[inline]
 fn has_hw_data() -> bool {
     unsafe {
         let status = inb(STATUS_PORT);
-        (status & STATUS_OUTPUT_BUFFER_FULL) != 0
+        (status & 0x21) == STATUS_OUTPUT_BUFFER_FULL
     }
 }
 
-/// Checks if an unread character is in the keyboard RX ring or pending in the PS/2 controller.
+/// Checks if an unread decoded character is available in the keyboard RX ring
+/// (draining any pending PS/2 scancodes first via `poll_try`).
 #[inline]
 pub fn has_data() -> bool {
-    if let Some(ring) = KBD_RX_RING.try_lock() {
-        if !ring.is_empty() {
-            return true;
-        }
-    }
-    has_hw_data()
+    poll_try();
+    KBD_RX_RING.try_lock().map_or(false, |ring| !ring.is_empty())
 }
 
 /// Drains pending bytes from PS/2 port 0x60 into `KBD_RX_RING` (or `MOUSE`) using `try_lock`

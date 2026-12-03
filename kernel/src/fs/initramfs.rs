@@ -350,9 +350,9 @@ impl Inode for ConsoleDevice {
         while read_bytes < buf.len() {
             crate::drivers::usb::poll_inputs_try();
             let ch = if let Some(c) = crate::drivers::usb::read_char() {
-                Some(c as u8)
+                if (c as u32) <= 0xFF { Some(c as u8) } else { continue; }
             } else if let Some(c) = crate::drivers::keyboard::read_char() {
-                Some(c as u8)
+                if (c as u32) <= 0xFF { Some(c as u8) } else { continue; }
             } else if let Some(b) = crate::drivers::serial::read_byte() {
                 Some(b)
             } else {
@@ -421,6 +421,9 @@ impl Inode for ConsoleDevice {
     }
 
     fn poll(&self) -> u32 {
+        crate::drivers::usb::poll_inputs_try();
+        crate::drivers::keyboard::poll_try();
+        crate::drivers::serial::poll_try();
         let mut revents = crate::fs::vfs::POLLOUT;
         if crate::drivers::keyboard::has_data()
             || crate::drivers::serial::has_byte()

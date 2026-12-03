@@ -70,6 +70,11 @@ impl UsbKeyboardState {
             report[2], report[3], report[4], report[5], report[6], report[7],
         ];
 
+        // Ignore USB HID ErrorRollOver (0x01) phantom reports so prev_keys isn't clobbered
+        if keys[0] == 0x01 {
+            return;
+        }
+
         let shift = (modifiers & 0x22) != 0; // Left Shift (0x02) or Right Shift (0x20)
         let ctrl = (modifiers & 0x11) != 0;  // Left Ctrl (0x01) or Right Ctrl (0x10)
 
@@ -235,6 +240,11 @@ pub fn hid_usage_to_char_with_mods(usage: u8, shift: bool, ctrl: bool, caps_lock
     if ctrl {
         return match usage {
             0x04..=0x1D => Some(((usage - 0x04) + 1) as char), // Ctrl+A..Z -> 0x01..0x1A
+            0x28 => Some('\n'),                                // Enter
+            0x29 => Some('\x1B'),                              // Esc
+            0x2A => Some('\x08'),                              // Backspace
+            0x2B => Some('\t'),                                // Tab
+            0x2C => Some(' '),                                 // Space
             0x2F => Some('\x1B'),                              // Ctrl+[
             0x31 => Some('\x1C'),                              // Ctrl+\
             0x30 => Some('\x1D'),                              // Ctrl+]
@@ -299,4 +309,52 @@ pub fn hid_usage_to_char(usage: u8, shift: bool) -> Option<char> {
 
         _ => None,
     }
+}
+
+/// Runs automated unit tests on USB HID keyboard report decoding (`CapsLock`, `Ctrl+<letter>`,
+/// ANSI arrow sequences, intra-report deduplication, and ErrorRollOver handling).
+pub fn run_hid_self_tests() {
+    let mut kbd = UsbKeyboardState::new();
+
+    // 1. CapsLock toggle + letter 'a' -> 'A', then toggle off -> 'a'
+    kbd.process_report(&[0, 0, 0x39, 0, 0, 0, 0, 0]); // CapsLock press
+    kbd.process_report(&[0, 0, 0, 0, 0, 0, 0, 0]);    // Release
+    kbd.process_report(&[0, 0, 0x04, 0, 0, 0, 0, 0]); // 'a' with CapsLock -> 'A'
+    assert_eq!(read_char(), Some('A'), "USB HID CapsLock should produce 'A'");
+    kbd.process_report(&[0, 0, 0, 0, 0, 0, 0, 0]);
+
+    // Shift + CapsLock -> lowercase 'a'
+    kbd.process_report(&[0x02, 0, 0x04, 0, 0, 0, 0, 0]); // Left Shift + 'a'
+    assert_eq!(read_char(), Some('a'), "USB HID Shift+CapsLock should produce 'a'");
+    kbd.process_report(&[0, 0, 0, 0, 0, 0, 0, 0]);
+
+    // CapsLock off
+    kbd.process_report(&[0, 0, 0x39, 0, 0, 0, 0, 0]);
+    kbd.process_report(&[0, 0, 0, 0, 0, 0, 0, 0]);
+
+    // 2. Ctrl+C -> \x03, Ctrl+D -> \x04, Ctrl+L -> \x0c
+    kbd.process_report(&[0x01, 0, 0x06, 0, 0, 0, 0, 0]); // Left Ctrl + 'c'
+    assert_eq!(read_char(), Some('\x03'), "USB HID Ctrl+C should produce \\x03");
+    kbd.process_report(&[0x01, 0, 0x07, 0, 0, 0, 0, 0]); // Left Ctrl + 'd'
+    assert_eq!(read_char(), Some('\x04'), "USB HID Ctrl+D should produce \\x04");
+    kbd.process_report(&[0x10, 0, 0x0F, 0, 0, 0, 0, 0]); // Right Ctrl + 'l'
+    assert_eq!(read_char(), Some('\x0c'), "USB HID Ctrl+L should produce \\x0c");
+    kbd.process_report(&[0, 0, 0, 0, 0, 0, 0, 0]);
+
+    // 3. Up Arrow (0x52) -> "\x1b[A" and intra-report duplicate suppression
+    kbd.process_report(&[0, 0, 0x52, 0x52, 0, 0, 0, 0]);
+    assert_eq!(read_char(), Some('\x1b'));
+    assert_eq!(read_char(), Some('['));
+    assert_eq!(read_char(), Some('A'));
+    assert_eq!(read_char(), None, "Duplicate usage in same report must be ignored");
+
+    // 4. ErrorRollOver (0x01) must not clobber prev_keys
+    kbd.process_report(&[0, 0, 0x04, 0, 0, 0, 0, 0]); // 'a' held
+    assert_eq!(read_char(), Some('a'));
+    kbd.process_report(&[0, 0, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01]); // ErrorRollOver
+    kbd.process_report(&[0, 0, 0x04, 0, 0, 0, 0, 0]); // 'a' still held
+    assert_eq!(read_char(), None, "ErrorRollOver must not cause duplicate 'a'");
+
+    // Clean up any queued GUI InputEvents generated during the test
+    INPUT_QUEUE.drain_into(|_| {});
 }
