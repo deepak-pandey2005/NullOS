@@ -79,6 +79,12 @@ impl FileDescriptor {
         if !self.flags.read {
             return Err(FsError::PermissionDenied);
         }
+        if self.flags.nonblock && !buf.is_empty() {
+            let p = self.inode.poll();
+            if (p & crate::fs::vfs::POLLIN) == 0 {
+                return Err(FsError::WouldBlock);
+            }
+        }
         let mut offset = self.offset.lock();
         let bytes_read = self.inode.read_at(*offset, buf)?;
         if bytes_read == 0 && self.flags.nonblock && !buf.is_empty() {

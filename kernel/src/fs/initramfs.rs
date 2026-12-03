@@ -319,11 +319,17 @@ impl ConsoleDevice {
 }
 
 static CONSOLE_ECHO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+static CONSOLE_ICRNL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 static CONSOLE_TERMIOS: crate::sync::Spinlock<Option<[u32; 15]>> = crate::sync::Spinlock::new(None);
 
 /// Returns whether terminal ECHO is currently enabled via termios.
 pub fn console_echo_enabled() -> bool {
     CONSOLE_ECHO.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Returns whether terminal ICRNL (`\r` -> `\n` input translation) is currently enabled via termios.
+pub fn console_icrnl_enabled() -> bool {
+    CONSOLE_ICRNL.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 impl Inode for ConsoleDevice {
@@ -342,7 +348,7 @@ impl Inode for ConsoleDevice {
         }
         let mut read_bytes = 0;
         while read_bytes < buf.len() {
-            crate::drivers::usb::poll_inputs();
+            crate::drivers::usb::poll_inputs_try();
             let ch = if let Some(c) = crate::drivers::usb::read_char() {
                 Some(c as u8)
             } else if let Some(c) = crate::drivers::keyboard::read_char() {
@@ -353,10 +359,15 @@ impl Inode for ConsoleDevice {
                 None
             };
 
-            if let Some(b) = ch {
+            if let Some(mut b) = ch {
+                if b == b'\r' && console_icrnl_enabled() {
+                    b = b'\n';
+                }
                 if console_echo_enabled() {
-                    unsafe {
-                        serial::write_byte(b);
+                    if b == b'\n' || b == b'\r' || b == b'\t' || b == 0x08 || (0x20..=0x7E).contains(&b) {
+                        crate::print!("{}", b as char);
+                    } else if b == 0x7F {
+                        crate::print!("\x08 \x08");
                     }
                 }
                 buf[read_bytes] = b;
@@ -411,7 +422,10 @@ impl Inode for ConsoleDevice {
 
     fn poll(&self) -> u32 {
         let mut revents = crate::fs::vfs::POLLOUT;
-        if crate::drivers::keyboard::has_data() || crate::drivers::serial::has_byte() {
+        if crate::drivers::keyboard::has_data()
+            || crate::drivers::serial::has_byte()
+            || crate::drivers::usb::has_data()
+        {
             revents |= crate::fs::vfs::POLLIN;
         }
         revents
@@ -444,6 +458,7 @@ impl Inode for ConsoleDevice {
                     unsafe {
                         core::ptr::copy_nonoverlapping(arg as *const u8, t.as_mut_ptr() as *mut u8, 60);
                     }
+                    CONSOLE_ICRNL.store((t[0] & 0o000400) != 0, core::sync::atomic::Ordering::Relaxed);
                     CONSOLE_ECHO.store((t[3] & 0o000010) != 0, core::sync::atomic::Ordering::Relaxed);
                     *CONSOLE_TERMIOS.lock() = Some(t);
                 }
