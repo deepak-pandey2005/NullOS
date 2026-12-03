@@ -26,6 +26,8 @@ case "${cmd}" in
         ;;
     check)
         make -C "${SDK_ROOT}/examples/sdk_demo" clean all verify
+        make -C "${SDK_ROOT}/examples/cpp_demo" clean all verify
+        make -C "${SDK_ROOT}/examples/dyn_musl_demo" clean all verify
         echo "[SDK] Full NullOS SDK check passed!"
         ;;
     *)

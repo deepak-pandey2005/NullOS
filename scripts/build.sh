@@ -88,8 +88,21 @@ fi
 if [ -f "${ROOT_DIR}/sdk/examples/sdk_demo/build/sdk_demo.elf" ]; then
     cp "${ROOT_DIR}/sdk/examples/sdk_demo/build/sdk_demo.elf" "${INITRAMFS_STAGE}/bin/sdk_demo.elf"
 fi
+if [ -f "${ROOT_DIR}/sdk/examples/cpp_demo/build/cpp_demo.elf" ]; then
+    cp "${ROOT_DIR}/sdk/examples/cpp_demo/build/cpp_demo.elf" "${INITRAMFS_STAGE}/bin/cpp_demo.elf"
+fi
+if [ -f "${ROOT_DIR}/sdk/examples/dyn_musl_demo/build/dyn_musl_demo.elf" ]; then
+    cp "${ROOT_DIR}/sdk/examples/dyn_musl_demo/build/dyn_musl_demo.elf" "${INITRAMFS_STAGE}/bin/dyn_musl_demo.elf"
+fi
 if [ -f "${ROOT_DIR}/user/libc/build/libc.so" ]; then
     cp "${ROOT_DIR}/user/libc/build/libc.so" "${INITRAMFS_STAGE}/lib/libc.so"
+fi
+if [ -f "/lib/ld-musl-x86_64.so.1" ]; then
+    cp -L "/lib/ld-musl-x86_64.so.1" "${INITRAMFS_STAGE}/lib/ld-musl-x86_64.so.1"
+    chmod 755 "${INITRAMFS_STAGE}/lib/ld-musl-x86_64.so.1"
+elif [ -f "/usr/lib/musl/lib/libc.so" ]; then
+    cp -L "/usr/lib/musl/lib/libc.so" "${INITRAMFS_STAGE}/lib/ld-musl-x86_64.so.1"
+    chmod 755 "${INITRAMFS_STAGE}/lib/ld-musl-x86_64.so.1"
 fi
 # (NPKG packaging removed in favor of standard USTAR initramfs)
 

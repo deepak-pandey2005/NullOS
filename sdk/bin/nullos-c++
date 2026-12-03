@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# NullOS SDK Standard C++ Compiler Driver
+set -euo pipefail
+
+BIN_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SDK_ROOT="$(cd "${BIN_DIR}/.." && pwd)"
+SDK_INC="${SDK_ROOT}/include"
+
+if command -v x86_64-linux-musl-g++ >/dev/null 2>&1; then
+    CXX="x86_64-linux-musl-g++"
+elif command -v musl-g++ >/dev/null 2>&1; then
+    CXX="musl-g++"
+else
+    CXX="g++"
+fi
+
+WANT_DYNAMIC=0
+FILTERED_ARGS=()
+for arg in "$@"; do
+    case "${arg}" in
+        --dynamic)
+            WANT_DYNAMIC=1
+            ;;
+        -shared)
+            WANT_DYNAMIC=1
+            FILTERED_ARGS+=("${arg}")
+            ;;
+        *)
+            FILTERED_ARGS+=("${arg}")
+            ;;
+    esac
+done
+
+EXTRA_FLAGS=("-I${SDK_INC}")
+if [ "${WANT_DYNAMIC}" -eq 0 ]; then
+    EXTRA_FLAGS+=("-static")
+fi
+
+exec "${CXX}" "${EXTRA_FLAGS[@]}" "${FILTERED_ARGS[@]}"

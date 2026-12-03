@@ -534,9 +534,13 @@ pub fn execute_user_elf(name: &str, elf_bytes: &[u8]) -> Result<i32, &'static st
                 *stack_u64.add(idx) = 6; idx += 1;
                 *stack_u64.add(idx) = 4096; idx += 1;
 
-                // AT_ENTRY (9) = entry_point
+                // AT_BASE (7) = interp_base
+                *stack_u64.add(idx) = 7; idx += 1;
+                *stack_u64.add(idx) = loaded_elf.interp_base; idx += 1;
+
+                // AT_ENTRY (9) = main_entry
                 *stack_u64.add(idx) = 9; idx += 1;
-                *stack_u64.add(idx) = loaded_elf.entry_point; idx += 1;
+                *stack_u64.add(idx) = loaded_elf.main_entry; idx += 1;
 
                 // AT_UID (11) = 0
                 *stack_u64.add(idx) = 11; idx += 1;
@@ -786,7 +790,7 @@ pub fn execve_current_process(
                 envp_vaddrs.push((page_vaddr_base + str_cursor) as u64);
             }
 
-            let u64_count = 1 + argv_vaddrs.len() + 1 + envp_vaddrs.len() + 1 + 24;
+            let u64_count = 1 + argv_vaddrs.len() + 1 + envp_vaddrs.len() + 1 + 26;
             let frame_bytes = ((u64_count * 8) + 15) & !15;
             let stack_offset = (str_cursor - frame_bytes) & !15;
             let stack_u64 = top_frame_ptr.add(stack_offset) as *mut u64;
@@ -807,7 +811,8 @@ pub fn execve_current_process(
             *stack_u64.add(idx) = 4; idx += 1; *stack_u64.add(idx) = loaded_elf.phent; idx += 1;
             *stack_u64.add(idx) = 5; idx += 1; *stack_u64.add(idx) = loaded_elf.phnum; idx += 1;
             *stack_u64.add(idx) = 6; idx += 1; *stack_u64.add(idx) = 4096; idx += 1;
-            *stack_u64.add(idx) = 9; idx += 1; *stack_u64.add(idx) = loaded_elf.entry_point; idx += 1;
+            *stack_u64.add(idx) = 7; idx += 1; *stack_u64.add(idx) = loaded_elf.interp_base; idx += 1;
+            *stack_u64.add(idx) = 9; idx += 1; *stack_u64.add(idx) = loaded_elf.main_entry; idx += 1;
             *stack_u64.add(idx) = 11; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
             *stack_u64.add(idx) = 12; idx += 1; *stack_u64.add(idx) = 0; idx += 1;
             *stack_u64.add(idx) = 13; idx += 1; *stack_u64.add(idx) = 0; idx += 1;

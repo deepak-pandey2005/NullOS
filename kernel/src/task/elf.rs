@@ -44,6 +44,8 @@ pub const ET_DYN: u16 = 3;
 
 /// Loadable segment type identifier in program headers.
 pub const PT_LOAD: u32 = 1;
+/// Dynamic linker / interpreter path segment type in program headers.
+pub const PT_INTERP: u32 = 3;
 /// Segment execute permission flag.
 pub const PF_X: u32 = 1;
 /// Segment write permission flag.
@@ -110,8 +112,13 @@ pub struct Elf64ProgramHeader {
 /// Information returned upon successful loading of an ELF binary image.
 #[derive(Debug, Clone, Copy)]
 pub struct LoadedUserElf {
-    /// Resolved virtual entry address where CPU execution starts.
+    /// Resolved virtual entry address where CPU execution starts
+    /// (for dynamically linked binaries with `PT_INTERP`, this is the interpreter's entry point).
     pub entry_point: u64,
+    /// Original main executable entry point (`AT_ENTRY`).
+    pub main_entry: u64,
+    /// Base virtual address where the `PT_INTERP` interpreter was loaded (`AT_BASE`), or 0 if none.
+    pub interp_base: u64,
     /// Lowest virtual load address among all mapped segments.
     pub load_base: u64,
     /// Total virtual memory span consumed by mapped segments.
@@ -192,21 +199,32 @@ pub fn validate_user_elf_headers(elf_data: &[u8]) -> Result<Elf64Header, &'stati
             if seg_end > elf_data.len() {
                 return Err("ELF segment payload exceeds file bounds");
             }
+        } else if ph.p_type == PT_INTERP {
+            if ph.p_filesz == 0 || ph.p_filesz > 256 {
+                return Err("ELF PT_INTERP size out of bounds");
+            }
+            let seg_off = usize::try_from(ph.p_offset).map_err(|_| "ELF PT_INTERP offset overflow")?;
+            let seg_filesz = usize::try_from(ph.p_filesz).map_err(|_| "ELF PT_INTERP filesz overflow")?;
+            let seg_end = seg_off
+                .checked_add(seg_filesz)
+                .ok_or("ELF PT_INTERP span overflow")?;
+            if seg_end > elf_data.len() {
+                return Err("ELF PT_INTERP exceeds file bounds");
+            }
         }
     }
 
     Ok(header)
 }
 
-/// Parses and loads a 64-bit ELF user binary into the active user address space.
+/// Internal helper that maps all `PT_LOAD` segments of an ELF64 image into the active address space.
 ///
-/// # Parameters
-/// - `elf_data`: Raw byte slice containing the complete ELF executable file image.
-///
-/// # Returns
-/// - `Ok(LoadedUserElf)` containing entry point and boundary metadata.
-/// - `Err(&'static str)` on format invalidation or mapping failure.
-pub fn load_user_elf(elf_data: &[u8]) -> Result<LoadedUserElf, &'static str> {
+/// If `forced_base` is `Some(base)`, all `PT_LOAD` segments and `e_entry` are offset by `base`
+/// (used for `PT_INTERP` dynamic linkers such as `/lib/ld-musl-x86_64.so.1`).
+fn load_elf_image(
+    elf_data: &[u8],
+    forced_base: Option<u64>,
+) -> Result<(u64, u64, u64, u64, u64, u64, Option<alloc::string::String>), &'static str> {
     let header = validate_user_elf_headers(elf_data)?;
     let ph_offset = header.e_phoff as usize;
     let ph_count = header.e_phnum as usize;
@@ -214,19 +232,37 @@ pub fn load_user_elf(elf_data: &[u8]) -> Result<LoadedUserElf, &'static str> {
 
     // For Position-Independent Executables (ET_DYN), default load base if segments start at 0
     let is_pie = header.e_type == ET_DYN;
-    let pie_base: u64 = 0x0000_0000_0040_0000;
+    if forced_base.is_some() && !is_pie {
+        return Err("PT_INTERP dynamic linker must be ET_DYN");
+    }
+    let pie_base: u64 = forced_base.unwrap_or(0x0000_0000_0040_0000);
 
     let mut min_vaddr = u64::MAX;
     let mut max_vaddr = 0u64;
     let mut phdr_vaddr: Option<u64> = None;
+    let mut interp_path: Option<alloc::string::String> = None;
 
     for i in 0..ph_count {
         let entry_offset = ph_offset + i * ph_size;
         let ph_ptr = unsafe { elf_data.as_ptr().add(entry_offset) as *const Elf64ProgramHeader };
         let ph = unsafe { ptr::read_unaligned(ph_ptr) };
 
+        if ph.p_type == PT_INTERP && forced_base.is_none() && interp_path.is_none() {
+            let off = ph.p_offset as usize;
+            let sz = ph.p_filesz as usize;
+            let raw = &elf_data[off..off + sz];
+            let nul = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+            let s = core::str::from_utf8(&raw[..nul])
+                .map_err(|_| "Invalid UTF-8 in PT_INTERP path")?;
+            if !s.is_empty() {
+                interp_path = Some(alloc::string::String::from(s));
+            }
+        }
+
         if ph.p_type == PT_LOAD && ph.p_memsz > 0 {
-            let seg_vaddr = if is_pie && ph.p_vaddr < pie_base {
+            let seg_vaddr = if let Some(base) = forced_base {
+                ph.p_vaddr.checked_add(base).ok_or("ELF interpreter vaddr overflow")?
+            } else if is_pie && ph.p_vaddr < pie_base {
                 ph.p_vaddr + pie_base
             } else {
                 ph.p_vaddr
@@ -239,13 +275,19 @@ pub fn load_user_elf(elf_data: &[u8]) -> Result<LoadedUserElf, &'static str> {
                 phdr_vaddr = Some(seg_vaddr + (header.e_phoff - ph.p_offset));
             }
 
-            // Verify address is in canonical user space (< 128 TiB)
-            if seg_vaddr == 0 || seg_vaddr >= 0x0000_8000_0000_0000 {
+            // Verify entire segment span is in canonical user space (< 128 TiB)
+            let seg_end_vaddr = seg_vaddr
+                .checked_add(ph.p_memsz)
+                .ok_or("ELF segment virtual span overflow")?;
+            if seg_vaddr == 0 || seg_end_vaddr > 0x0000_8000_0000_0000 {
                 return Err("User ELF segment attempted mapping into NULL or kernel address space");
             }
 
             let start_vaddr = seg_vaddr & !0xFFF; // Page-align
-            let end_vaddr = (seg_vaddr + ph.p_memsz + PAGE_SIZE_4K - 1) & !0xFFF;
+            let end_vaddr = seg_end_vaddr
+                .checked_add(PAGE_SIZE_4K - 1)
+                .ok_or("ELF segment page-align overflow")?
+                & !0xFFF;
 
             let mut page_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
             if (ph.p_flags & PF_W) != 0 {
@@ -320,21 +362,87 @@ pub fn load_user_elf(elf_data: &[u8]) -> Result<LoadedUserElf, &'static str> {
         }
     }
 
-    let resolved_entry = if is_pie && header.e_entry < pie_base {
+    let resolved_entry = if let Some(base) = forced_base {
+        header.e_entry.checked_add(base).ok_or("ELF interpreter entry overflow")?
+    } else if is_pie && header.e_entry < pie_base {
         header.e_entry + pie_base
     } else {
         header.e_entry
     };
 
     let resolved_load_base = if min_vaddr != u64::MAX { min_vaddr } else { 0 };
-    Ok(LoadedUserElf {
-        entry_point: resolved_entry,
-        load_base: resolved_load_base,
-        total_memory_size: if max_vaddr > min_vaddr { max_vaddr - min_vaddr } else { 0 },
-        phdr_vaddr: phdr_vaddr.unwrap_or_else(|| resolved_load_base.saturating_add(header.e_phoff)),
-        phent: header.e_phentsize as u64,
-        phnum: header.e_phnum as u64,
-    })
+    let total_memory_size = if max_vaddr > min_vaddr { max_vaddr - min_vaddr } else { 0 };
+    let resolved_phdr_vaddr = phdr_vaddr.unwrap_or_else(|| resolved_load_base.saturating_add(header.e_phoff));
+
+    Ok((
+        resolved_entry,
+        resolved_load_base,
+        total_memory_size,
+        resolved_phdr_vaddr,
+        header.e_phentsize as u64,
+        header.e_phnum as u64,
+        interp_path,
+    ))
+}
+
+/// Parses and loads a 64-bit ELF user binary into the active user address space.
+///
+/// If the binary contains a `PT_INTERP` segment (e.g. `/lib/ld-musl-x86_64.so.1`),
+/// the interpreter is resolved via VFS, mapped at `0x4000_0000` (`AT_BASE`), and
+/// `entry_point` is set to the interpreter's entry point while `main_entry` holds
+/// the executable's original `e_entry` (`AT_ENTRY`).
+///
+/// # Parameters
+/// - `elf_data`: Raw byte slice containing the complete ELF executable file image.
+///
+/// # Returns
+/// - `Ok(LoadedUserElf)` containing entry point and boundary metadata.
+/// - `Err(&'static str)` on format invalidation or mapping failure.
+pub fn load_user_elf(elf_data: &[u8]) -> Result<LoadedUserElf, &'static str> {
+    let (main_entry, load_base, total_memory_size, phdr_vaddr, phent, phnum, interp_path) =
+        load_elf_image(elf_data, None)?;
+
+    if let Some(ref path) = interp_path {
+        const INTERP_BASE: u64 = 0x0000_0000_4000_0000;
+        let main_end = load_base.saturating_add(total_memory_size);
+        if total_memory_size > 0 && load_base < INTERP_BASE + 0x1000_0000 && main_end > INTERP_BASE {
+            return Err("Main ELF image overlaps PT_INTERP base");
+        }
+        let inode = crate::fs::vfs::VFS
+            .resolve_path(path)
+            .map_err(|_| "Failed to resolve PT_INTERP dynamic linker in VFS")?;
+        let size = inode.stat().size;
+        if size == 0 {
+            return Err("PT_INTERP dynamic linker file is empty");
+        }
+        let mut interp_bytes = alloc::vec![0u8; size];
+        inode
+            .read_at(0, &mut interp_bytes)
+            .map_err(|_| "Failed to read PT_INTERP dynamic linker from VFS")?;
+
+        let (interp_entry, _, _, _, _, _, _) = load_elf_image(&interp_bytes, Some(INTERP_BASE))?;
+        Ok(LoadedUserElf {
+            entry_point: interp_entry,
+            main_entry,
+            interp_base: INTERP_BASE,
+            load_base,
+            total_memory_size,
+            phdr_vaddr,
+            phent,
+            phnum,
+        })
+    } else {
+        Ok(LoadedUserElf {
+            entry_point: main_entry,
+            main_entry,
+            interp_base: 0,
+            load_base,
+            total_memory_size,
+            phdr_vaddr,
+            phent,
+            phnum,
+        })
+    }
 }
 
 /// Helper synthesizing a valid 64-bit ELF binary image in memory from code bytes for self-tests.

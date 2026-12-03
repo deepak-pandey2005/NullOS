@@ -343,6 +343,115 @@ pub fn run() -> SuiteCounts {
         check!(mapped_ok && unmap_ret == 0 && !still_mapped, "SYS_MMAP + SYS_MUNMAP unmaps and frees user page");
     }
 
+    // 19. PT_INTERP validation & dynamic linker loading (AT_BASE / AT_ENTRY)
+    {
+        use crate::task::elf::{
+            Elf64Header, Elf64ProgramHeader, ET_DYN, PT_INTERP, PT_LOAD, PF_R, PF_X,
+            load_user_elf, validate_user_elf_headers,
+        };
+        let build_interp_elf = |interp: &[u8], filesz_override: Option<u64>| -> alloc::vec::Vec<u8> {
+            let hdr_sz = core::mem::size_of::<Elf64Header>();
+            let ph_sz = core::mem::size_of::<Elf64ProgramHeader>();
+            let interp_off = hdr_sz + 2 * ph_sz;
+            let code_off = (interp_off + interp.len() + 15) & !15;
+            let total = code_off + 16;
+            let mut buf = alloc::vec![0u8; total];
+
+            let mut hdr = Elf64Header {
+                e_ident: [0; 16],
+                e_type: ET_DYN,
+                e_machine: 0x3E,
+                e_version: 1,
+                e_entry: 0x1000,
+                e_phoff: hdr_sz as u64,
+                e_shoff: 0,
+                e_flags: 0,
+                e_ehsize: hdr_sz as u16,
+                e_phentsize: ph_sz as u16,
+                e_phnum: 2,
+                e_shentsize: 0,
+                e_shnum: 0,
+                e_shstrndx: 0,
+            };
+            hdr.e_ident[0..4].copy_from_slice(&[0x7F, b'E', b'L', b'F']);
+            hdr.e_ident[4] = 2;
+            hdr.e_ident[5] = 1;
+            hdr.e_ident[6] = 1;
+
+            let ph_interp = Elf64ProgramHeader {
+                p_type: PT_INTERP,
+                p_flags: PF_R,
+                p_offset: interp_off as u64,
+                p_vaddr: interp_off as u64,
+                p_paddr: interp_off as u64,
+                p_filesz: filesz_override.unwrap_or(interp.len() as u64),
+                p_memsz: filesz_override.unwrap_or(interp.len() as u64),
+                p_align: 1,
+            };
+            let ph_load = Elf64ProgramHeader {
+                p_type: PT_LOAD,
+                p_flags: PF_R | PF_X,
+                p_offset: 0,
+                p_vaddr: 0,
+                p_paddr: 0,
+                p_filesz: total as u64,
+                p_memsz: 0x2000,
+                p_align: 0x1000,
+            };
+
+            unsafe {
+                core::ptr::write_unaligned(buf.as_mut_ptr() as *mut Elf64Header, hdr);
+                core::ptr::write_unaligned(buf.as_mut_ptr().add(hdr_sz) as *mut Elf64ProgramHeader, ph_interp);
+                core::ptr::write_unaligned(buf.as_mut_ptr().add(hdr_sz + ph_sz) as *mut Elf64ProgramHeader, ph_load);
+            }
+            buf[interp_off..interp_off + interp.len()].copy_from_slice(interp);
+            buf[code_off] = 0xC3; // ret
+            buf
+        };
+
+        let bad_zero = build_interp_elf(b"/lib/ld-musl-x86_64.so.1\0", Some(0));
+        let bad_huge = build_interp_elf(b"/lib/ld-musl-x86_64.so.1\0", Some(300));
+        let missing_elf = build_interp_elf(b"/__missing_interp__.so\0", None);
+
+        let val_rejects = validate_user_elf_headers(&bad_zero).is_err()
+            && validate_user_elf_headers(&bad_huge).is_err();
+
+        let (orig_cr3, _) = crate::memory::paging::x86::read_cr3();
+        let missing_ok = if let Ok(tmp_as) = crate::memory::address_space::AddressSpace::new() {
+            unsafe { tmp_as.activate(); }
+            let res = load_user_elf(&missing_elf);
+            unsafe { crate::memory::paging::x86::write_cr3(orig_cr3); }
+            drop(tmp_as);
+            res.is_err()
+        } else {
+            false
+        };
+
+        let musl_ok = if crate::fs::vfs::VFS.resolve_path("/lib/ld-musl-x86_64.so.1").is_ok() {
+            let valid_elf = build_interp_elf(b"/lib/ld-musl-x86_64.so.1\0", None);
+            if let Ok(tmp_as) = crate::memory::address_space::AddressSpace::new() {
+                unsafe { tmp_as.activate(); }
+                let res = load_user_elf(&valid_elf);
+                unsafe { crate::memory::paging::x86::write_cr3(orig_cr3); }
+                drop(tmp_as);
+                match res {
+                    Ok(loaded) => {
+                        loaded.interp_base == 0x4000_0000
+                            && loaded.main_entry == 0x40_1000
+                            && loaded.entry_point > 0x4000_0000
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+
+        check!(val_rejects && missing_ok && musl_ok, "PT_INTERP validation, error path, and ld-musl AT_BASE loading");
+    }
+
     crate::println!("[M42/UNIT] Completed: passed={}, failed={}", passed, failed);
     SuiteCounts::record(passed, failed)
 }

@@ -7,6 +7,26 @@ SDK_ROOT="$(cd "${BIN_DIR}/.." && pwd)"
 SDK_INC="${SDK_ROOT}/include"
 
 CC="musl-gcc"
-EXTRA_FLAGS=("-I${SDK_INC}" "-static")
+WANT_DYNAMIC=0
+FILTERED_ARGS=()
+for arg in "$@"; do
+    case "${arg}" in
+        --dynamic)
+            WANT_DYNAMIC=1
+            ;;
+        -shared)
+            WANT_DYNAMIC=1
+            FILTERED_ARGS+=("${arg}")
+            ;;
+        *)
+            FILTERED_ARGS+=("${arg}")
+            ;;
+    esac
+done
 
-exec "${CC}" "${EXTRA_FLAGS[@]}" "$@"
+EXTRA_FLAGS=("-I${SDK_INC}")
+if [ "${WANT_DYNAMIC}" -eq 0 ]; then
+    EXTRA_FLAGS+=("-static")
+fi
+
+exec "${CC}" "${EXTRA_FLAGS[@]}" "${FILTERED_ARGS[@]}"

@@ -6,6 +6,7 @@
 
 SDK_ROOT ?= $(abspath $(dir $(lastword $(MAKEFILE_LIST))))
 NULLOS_CC ?= $(SDK_ROOT)/bin/nullos-cc
+NULLOS_CXX ?= $(SDK_ROOT)/bin/nullos-c++
 NULLOS_PKG ?= $(SDK_ROOT)/bin/nullos-pkg
 NULLOS_DBG ?= $(SDK_ROOT)/bin/nullos-dbg
 
@@ -19,12 +20,13 @@ OUT_ELF := $(BUILD_DIR)/$(APP_NAME).elf
 OUT_NPKG := $(BUILD_DIR)/$(APP_NAME).npkg
 
 SDK_MODE_FLAG := $(if $(filter dynamic,$(APP_MODE)),--dynamic,)
+SDK_COMPILER := $(if $(filter %.cpp %.cc %.cxx,$(SRCS)),$(NULLOS_CXX),$(NULLOS_CC))
 
 all: $(OUT_ELF)
 
 $(OUT_ELF): $(SRCS)
 	@mkdir -p $(BUILD_DIR)
-	$(NULLOS_CC) $(SDK_MODE_FLAG) $(SRCS) -o $(OUT_ELF)
+	$(SDK_COMPILER) $(SDK_MODE_FLAG) $(SRCS) -o $(OUT_ELF)
 
 verify: $(OUT_ELF)
 	$(NULLOS_DBG) check $(OUT_ELF)
