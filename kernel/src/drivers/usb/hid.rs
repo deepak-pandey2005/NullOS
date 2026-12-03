@@ -27,13 +27,13 @@
 
 #![allow(dead_code)]
 
-use alloc::collections::VecDeque;
+use crate::drivers::keyboard::CharRing;
 use crate::graphics::event::{InputEvent, MouseButton, INPUT_QUEUE};
 use crate::graphics::mouse::MOUSE;
 use crate::sync::Spinlock;
 
-/// FIFO buffer storing decoded ASCII characters from USB keyboard inputs for interactive shell reading.
-pub static USB_CHAR_QUEUE: Spinlock<VecDeque<char>> = Spinlock::new(VecDeque::new());
+/// Fixed-capacity RX ring buffer storing decoded characters from USB keyboard inputs (zero heap allocation).
+pub static USB_CHAR_QUEUE: Spinlock<CharRing<256>> = Spinlock::new(CharRing::new());
 
 /// State tracker for USB Keyboard Boot Protocol reports.
 ///
@@ -84,10 +84,12 @@ impl UsbKeyboardState {
 
                 if let Some(ch) = ch {
                     // Buffer character for interactive shell
-                    USB_CHAR_QUEUE.lock().push_back(ch);
+                    if let Some(mut q) = USB_CHAR_QUEUE.try_lock() {
+                        q.push(ch);
+                    }
 
                     // Push to Desktop Window Manager input queue
-                    INPUT_QUEUE.push(InputEvent::Key {
+                    INPUT_QUEUE.try_push(InputEvent::Key {
                         scancode: key,
                         character: Some(ch),
                         pressed: true,
@@ -100,7 +102,7 @@ impl UsbKeyboardState {
         for &old_key in &self.prev_keys {
             if old_key != 0 && !keys.contains(&old_key) {
                 let ch = hid_usage_to_char(old_key, shift);
-                INPUT_QUEUE.push(InputEvent::Key {
+                INPUT_QUEUE.try_push(InputEvent::Key {
                     scancode: old_key,
                     character: ch,
                     pressed: false,
@@ -138,9 +140,8 @@ impl UsbMouseState {
         let dx = (report[1] as i8) as isize;
         let dy = (report[2] as i8) as isize;
 
-        // Move cursor via global MOUSE state
-        {
-            let mut mouse = MOUSE.lock();
+        // Move cursor via global MOUSE state (use try_lock so IRQ polling never deadlocks)
+        if let Some(mut mouse) = MOUSE.try_lock() {
             mouse.move_relative(dx, dy);
 
             let x = mouse.x;
@@ -151,9 +152,9 @@ impl UsbMouseState {
                 let was_down = (prev & mask) != 0;
                 let is_down = (curr & mask) != 0;
                 if !was_down && is_down {
-                    INPUT_QUEUE.push(InputEvent::MouseDown { button: btn, x, y });
+                    INPUT_QUEUE.try_push(InputEvent::MouseDown { button: btn, x, y });
                 } else if was_down && !is_down {
-                    INPUT_QUEUE.push(InputEvent::MouseUp { button: btn, x, y });
+                    INPUT_QUEUE.try_push(InputEvent::MouseUp { button: btn, x, y });
                 }
             };
 
@@ -175,9 +176,14 @@ pub static USB_KEYBOARD: Spinlock<UsbKeyboardState> = Spinlock::new(UsbKeyboardS
 /// Global USB mouse state tracker.
 pub static USB_MOUSE: Spinlock<UsbMouseState> = Spinlock::new(UsbMouseState::new());
 
+/// Returns true if an unread character is waiting in the USB keyboard RX ring.
+pub fn has_data() -> bool {
+    USB_CHAR_QUEUE.try_lock().map_or(false, |q| !q.is_empty())
+}
+
 /// Reads a pending character from the USB keyboard input queue, if one is available.
 pub fn read_char() -> Option<char> {
-    USB_CHAR_QUEUE.lock().pop_front()
+    USB_CHAR_QUEUE.lock().pop()
 }
 
 /// Translates a standard USB HID Keyboard Usage ID to its corresponding ASCII character.

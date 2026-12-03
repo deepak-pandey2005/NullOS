@@ -1,6 +1,5 @@
 //! Raw Input Event Queue (`evdev`-style kernel interface).
 
-use alloc::collections::VecDeque;
 use crate::sync::Spinlock;
 
 /// Mouse button identifiers.
@@ -56,32 +55,84 @@ pub enum InputEvent {
     },
 }
 
-/// Thread-safe input event queue.
+const EVENT_RING_CAP: usize = 512;
+const EMPTY_INPUT_EVENT: InputEvent = InputEvent::Key {
+    scancode: 0,
+    character: None,
+    pressed: false,
+};
+
+struct EventRing {
+    buf: [InputEvent; EVENT_RING_CAP],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl EventRing {
+    const fn new() -> Self {
+        Self {
+            buf: [EMPTY_INPUT_EVENT; EVENT_RING_CAP],
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, event: InputEvent) {
+        if self.len < EVENT_RING_CAP {
+            self.buf[self.tail] = event;
+            self.tail = (self.tail + 1) % EVENT_RING_CAP;
+            self.len += 1;
+        }
+    }
+
+    fn pop(&mut self) -> Option<InputEvent> {
+        if self.len == 0 {
+            return None;
+        }
+        let ev = self.buf[self.head];
+        self.head = (self.head + 1) % EVENT_RING_CAP;
+        self.len -= 1;
+        Some(ev)
+    }
+
+    fn clear(&mut self) {
+        self.head = 0;
+        self.tail = 0;
+        self.len = 0;
+    }
+}
+
+/// Thread-safe input event queue (fixed-capacity, zero heap allocation).
 pub struct EventQueue {
-    events: Spinlock<VecDeque<InputEvent>>,
+    events: Spinlock<EventRing>,
 }
 
 impl EventQueue {
     pub const fn new() -> Self {
         Self {
-            events: Spinlock::new(VecDeque::new()),
+            events: Spinlock::new(EventRing::new()),
         }
     }
 
     pub fn push(&self, event: InputEvent) {
-        let mut queue = self.events.lock();
-        if queue.len() < 1024 {
-            queue.push_back(event);
+        self.events.lock().push(event);
+    }
+
+    pub fn try_push(&self, event: InputEvent) {
+        if let Some(mut queue) = self.events.try_lock() {
+            queue.push(event);
         }
     }
 
     pub fn pop(&self) -> Option<InputEvent> {
-        self.events.lock().pop_front()
+        self.events.lock().pop()
     }
 
     pub fn drain_into<F: FnMut(InputEvent)>(&self, mut handler: F) {
         let mut queue = self.events.lock();
-        for event in queue.drain(..) {
+        while let Some(event) = queue.pop() {
             handler(event);
         }
     }
@@ -104,7 +155,9 @@ fn btn_code(b: MouseButton) -> u32 {
 /// Polls hardware input devices (USB HID, PS/2 keyboard, COM1 serial, and queued mouse events)
 /// and returns the next raw input event for Ring 3.
 pub fn poll_raw_input() -> Option<RawInputEvent> {
-    crate::drivers::usb::poll_inputs();
+    crate::drivers::usb::poll_inputs_try();
+    crate::drivers::keyboard::poll_try();
+    crate::drivers::serial::poll_try();
 
     if let Some(ev) = INPUT_QUEUE.pop() {
         return Some(match ev {

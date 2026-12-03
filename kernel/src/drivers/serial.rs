@@ -48,6 +48,54 @@ pub fn init() {
     }
 }
 
+/// Fixed-capacity RX ring buffer for COM1 serial input (zero heap allocation).
+struct ByteRing<const N: usize> {
+    buf: [u8; N],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl<const N: usize> ByteRing<N> {
+    const fn new() -> Self {
+        Self {
+            buf: [0; N],
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+
+    fn push(&mut self, b: u8) {
+        if self.len < N {
+            self.buf[self.tail] = b;
+            self.tail = (self.tail + 1) % N;
+            self.len += 1;
+        } else {
+            self.buf[self.tail] = b;
+            self.tail = (self.tail + 1) % N;
+            self.head = (self.head + 1) % N;
+        }
+    }
+
+    fn pop(&mut self) -> Option<u8> {
+        if self.len == 0 {
+            return None;
+        }
+        let b = self.buf[self.head];
+        self.head = (self.head + 1) % N;
+        self.len -= 1;
+        Some(b)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
+static SERIAL_RX_RING: crate::sync::Spinlock<ByteRing<512>> =
+    crate::sync::Spinlock::new(ByteRing::new());
+
 /// Checks if an incoming byte is available in the COM1 receive buffer.
 pub fn has_incoming_byte() -> bool {
     unsafe {
@@ -62,27 +110,43 @@ pub fn has_incoming_byte() -> bool {
     }
 }
 
-/// Returns true if an unread byte is pending in the COM1 receive FIFO.
-pub fn has_byte() -> bool {
-    has_incoming_byte()
-}
-
-/// Reads a byte from COM1 if one is available, without blocking.
-pub fn read_byte() -> Option<u8> {
-    if has_incoming_byte() {
+/// Drains pending bytes from COM1 UART into `SERIAL_RX_RING` using `try_lock`
+/// so it is safe to call from the APIC timer IRQ handler without deadlocking.
+pub fn poll_try() {
+    let Some(mut ring) = SERIAL_RX_RING.try_lock() else {
+        return;
+    };
+    for _ in 0..64 {
+        if !has_incoming_byte() {
+            break;
+        }
+        let b: u8;
         unsafe {
-            let mut b: u8;
             core::arch::asm!(
                 "in al, dx",
                 in("dx") COM1_DATA,
                 out("al") b,
                 options(nomem, nostack),
             );
-            Some(b)
         }
-    } else {
-        None
+        ring.push(b);
     }
+}
+
+/// Returns true if an unread byte is pending in the serial RX ring or COM1 receive FIFO.
+pub fn has_byte() -> bool {
+    if let Some(ring) = SERIAL_RX_RING.try_lock() {
+        if !ring.is_empty() {
+            return true;
+        }
+    }
+    has_incoming_byte()
+}
+
+/// Reads a byte from COM1 RX ring (draining hardware FIFO first), without blocking.
+pub fn read_byte() -> Option<u8> {
+    poll_try();
+    SERIAL_RX_RING.lock().pop()
 }
 
 /// Write a single byte to COM1, busy-waiting until the transmit buffer is empty.

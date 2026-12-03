@@ -106,6 +106,30 @@ impl<T> Spinlock<T> {
             re_enable_interrupts: re_enable,
         }
     }
+
+    /// Attempts to acquire the spinlock without spinning.
+    ///
+    /// Returns `None` immediately if the lock is already held.
+    pub fn try_lock(&self) -> Option<SpinlockGuard<'_, T>> {
+        let re_enable = are_interrupts_enabled();
+        disable_interrupts();
+
+        if self
+            .locked
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            Some(SpinlockGuard {
+                lock: self,
+                re_enable_interrupts: re_enable,
+            })
+        } else {
+            if re_enable {
+                enable_interrupts();
+            }
+            None
+        }
+    }
 }
 
 /// RAII guard providing mutable reference access to data protected by a [`Spinlock`].

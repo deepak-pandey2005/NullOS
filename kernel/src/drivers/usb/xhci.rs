@@ -462,21 +462,26 @@ impl XhciController {
                             unsafe {
                                 core::ptr::copy_nonoverlapping(buf_ptr, report.as_mut_ptr(), 8);
                             }
-                            USB_KEYBOARD.lock().process_report(&report);
+                            if let Some(mut kbd) = USB_KEYBOARD.try_lock() {
+                                kbd.process_report(&report);
+                            }
                         } else if dev.is_mouse {
                             let mut report = [0u8; 4];
                             unsafe {
                                 core::ptr::copy_nonoverlapping(buf_ptr, report.as_mut_ptr(), 4);
                             }
-                            USB_MOUSE.lock().process_report(&report);
+                            if let Some(mut mouse) = USB_MOUSE.try_lock() {
+                                mouse.process_report(&report);
+                            }
                         }
 
                         // Re-queue transfer on this endpoint
                         if let Some(ref ring_lock) = dev.ep_in_ring {
-                            let mut ring = ring_lock.lock();
-                            let req_len = if dev.is_keyboard { 8 } else { 4 };
-                            ring.push(Trb::normal(buf_frame.start_address().as_u64(), req_len, true));
-                            Self::ring_doorbell_raw(db_base, slot_id, ep_id as u32);
+                            if let Some(mut ring) = ring_lock.try_lock() {
+                                let req_len = if dev.is_keyboard { 8 } else { 4 };
+                                ring.push(Trb::normal(buf_frame.start_address().as_u64(), req_len, true));
+                                Self::ring_doorbell_raw(db_base, slot_id, ep_id as u32);
+                            }
                         }
                     }
                 }

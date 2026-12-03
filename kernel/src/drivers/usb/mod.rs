@@ -24,7 +24,7 @@ pub mod xhci;
 
 use alloc::vec::Vec;
 use crate::println;
-pub use hid::read_char;
+pub use hid::{has_data, read_char};
 pub use xhci::{XhciUsbDevice, XHCI};
 
 /// Initializes the USB Subsystem and probes PCI for xHCI controllers.
@@ -59,6 +59,15 @@ pub fn device_count() -> usize {
 pub fn poll_inputs() {
     if let Some(ref mut controller) = *XHCI.lock() {
         controller.poll_inputs();
+    }
+}
+
+/// Non-blocking `try_lock` variant of [`poll_inputs`] safe to invoke from IRQ / timer-tick context.
+pub fn poll_inputs_try() {
+    if let Some(mut guard) = XHCI.try_lock() {
+        if let Some(ref mut controller) = *guard {
+            controller.poll_inputs();
+        }
     }
 }
 

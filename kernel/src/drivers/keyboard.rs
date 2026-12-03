@@ -264,15 +264,105 @@ impl KeyboardState {
     }
 }
 
+/// Fixed-capacity ring buffer for decoded keyboard characters (zero heap allocation).
+pub struct CharRing<const N: usize> {
+    buf: [char; N],
+    head: usize,
+    tail: usize,
+    len: usize,
+}
+
+impl<const N: usize> CharRing<N> {
+    pub const fn new() -> Self {
+        Self {
+            buf: ['\0'; N],
+            head: 0,
+            tail: 0,
+            len: 0,
+        }
+    }
+
+    pub fn push(&mut self, ch: char) {
+        if self.len < N {
+            self.buf[self.tail] = ch;
+            self.tail = (self.tail + 1) % N;
+            self.len += 1;
+        } else {
+            // Overwrite oldest character on overflow so newest input isn't lost
+            self.buf[self.tail] = ch;
+            self.tail = (self.tail + 1) % N;
+            self.head = (self.head + 1) % N;
+        }
+    }
+
+    pub fn pop(&mut self) -> Option<char> {
+        if self.len == 0 {
+            return None;
+        }
+        let ch = self.buf[self.head];
+        self.head = (self.head + 1) % N;
+        self.len -= 1;
+        Some(ch)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// Global synchronized keyboard decoder state.
 pub static KEYBOARD: Spinlock<KeyboardState> = Spinlock::new(KeyboardState::new());
 
+/// Global RX ring buffer for decoded PS/2 keyboard characters.
+pub static KBD_RX_RING: Spinlock<CharRing<256>> = Spinlock::new(CharRing::new());
+
 /// Checks if an unread byte is pending in the PS/2 controller output buffer.
 #[inline]
-pub fn has_data() -> bool {
+fn has_hw_data() -> bool {
     unsafe {
         let status = inb(STATUS_PORT);
         (status & STATUS_OUTPUT_BUFFER_FULL) != 0
+    }
+}
+
+/// Checks if an unread character is in the keyboard RX ring or pending in the PS/2 controller.
+#[inline]
+pub fn has_data() -> bool {
+    if let Some(ring) = KBD_RX_RING.try_lock() {
+        if !ring.is_empty() {
+            return true;
+        }
+    }
+    has_hw_data()
+}
+
+/// Drains pending bytes from PS/2 port 0x60 into `KBD_RX_RING` (or `MOUSE`) using `try_lock`
+/// so it is safe to call from the APIC timer IRQ handler without deadlocking.
+pub fn poll_try() {
+    for _ in 0..64 {
+        let status = unsafe { inb(STATUS_PORT) };
+        if (status & STATUS_OUTPUT_BUFFER_FULL) == 0 {
+            break;
+        }
+        let is_mouse = (status & 0x20) != 0;
+        if is_mouse {
+            let Some(mut mouse) = crate::graphics::mouse::MOUSE.try_lock() else {
+                break;
+            };
+            let byte = unsafe { inb(DATA_PORT) };
+            mouse.process_byte(byte);
+        } else {
+            let Some(mut kbd) = KEYBOARD.try_lock() else {
+                break;
+            };
+            let Some(mut ring) = KBD_RX_RING.try_lock() else {
+                break;
+            };
+            let byte = unsafe { inb(DATA_PORT) };
+            if let Some(ch) = kbd.process_scancode(byte) {
+                ring.push(ch);
+            }
+        }
     }
 }
 
@@ -302,19 +392,12 @@ pub fn read_scancode() -> Option<u8> {
     None
 }
 
-/// Polls for an available scan code and decodes it into an ASCII character,
-/// updating modifier states (Shift, CapsLock, Ctrl, Alt).
+/// Polls for an available scan code and returns the next buffered ASCII/control character.
 ///
-/// Returns `Some(char)` if a valid ASCII key or control character was pressed.
+/// Returns `Some(char)` if a valid key or control character was pressed.
 pub fn read_char() -> Option<char> {
-    while let Some((is_mouse, byte)) = read_port60() {
-        if is_mouse {
-            crate::graphics::mouse::MOUSE.lock().process_byte(byte);
-        } else if let Some(ch) = KEYBOARD.lock().process_scancode(byte) {
-            return Some(ch);
-        }
-    }
-    None
+    poll_try();
+    KBD_RX_RING.lock().pop()
 }
 
 /// Enables the PS/2 2nd port (auxiliary mouse device) on the 8042 controller.
@@ -330,7 +413,7 @@ pub fn enable_mouse() {
         outb(DATA_PORT, 0xF4);    // Enable data reporting
 
         for _ in 0..10_000 {
-            if has_data() {
+            if has_hw_data() {
                 let _ = inb(DATA_PORT);
                 break;
             }
@@ -360,7 +443,7 @@ pub fn init() {
 
     // Flush any pending data in the output buffer (up to 32 bytes)
     for _ in 0..32 {
-        if has_data() {
+        if has_hw_data() {
             unsafe {
                 let _ = inb(DATA_PORT);
             }

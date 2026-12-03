@@ -45,7 +45,7 @@ impl MouseState {
         self.x = (self.x + dx).clamp(0, max_x);
         self.y = (self.y + dy).clamp(0, max_y);
 
-        INPUT_QUEUE.push(InputEvent::MouseMove {
+        INPUT_QUEUE.try_push(InputEvent::MouseMove {
             x: self.x,
             y: self.y,
             dx,
@@ -107,13 +107,13 @@ impl MouseState {
         if left != self.left_pressed {
             self.left_pressed = left;
             if left {
-                INPUT_QUEUE.push(InputEvent::MouseDown {
+                INPUT_QUEUE.try_push(InputEvent::MouseDown {
                     button: MouseButton::Left,
                     x: self.x,
                     y: self.y,
                 });
             } else {
-                INPUT_QUEUE.push(InputEvent::MouseUp {
+                INPUT_QUEUE.try_push(InputEvent::MouseUp {
                     button: MouseButton::Left,
                     x: self.x,
                     y: self.y,
@@ -124,13 +124,13 @@ impl MouseState {
         if right != self.right_pressed {
             self.right_pressed = right;
             if right {
-                INPUT_QUEUE.push(InputEvent::MouseDown {
+                INPUT_QUEUE.try_push(InputEvent::MouseDown {
                     button: MouseButton::Right,
                     x: self.x,
                     y: self.y,
                 });
             } else {
-                INPUT_QUEUE.push(InputEvent::MouseUp {
+                INPUT_QUEUE.try_push(InputEvent::MouseUp {
                     button: MouseButton::Right,
                     x: self.x,
                     y: self.y,
@@ -141,13 +141,13 @@ impl MouseState {
         if middle != self.middle_pressed {
             self.middle_pressed = middle;
             if middle {
-                INPUT_QUEUE.push(InputEvent::MouseDown {
+                INPUT_QUEUE.try_push(InputEvent::MouseDown {
                     button: MouseButton::Middle,
                     x: self.x,
                     y: self.y,
                 });
             } else {
-                INPUT_QUEUE.push(InputEvent::MouseUp {
+                INPUT_QUEUE.try_push(InputEvent::MouseUp {
                     button: MouseButton::Middle,
                     x: self.x,
                     y: self.y,

@@ -159,6 +159,9 @@ pub extern "C" fn timer_handler() {
     crate::perf::pmu::record_sw_irq();
     super::apic::on_timer_tick();
     super::apic::end_of_interrupt();
+    crate::drivers::keyboard::poll_try();
+    crate::drivers::serial::poll_try();
+    crate::drivers::usb::poll_inputs_try();
     let ticks = super::apic::get_ticks();
     crate::task::timer_tick(ticks);
     let elapsed = crate::perf::tsc::read_tsc().saturating_sub(t0);
