@@ -67,7 +67,14 @@ unsafe fn outb(port: u16, val: u8) {
     }
 }
 
-/// Internal modifier tracking state for Scan Code Set 1 decoding.
+/// Decoded key output from a PS/2 scan code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyOutput {
+    Char(char),
+    Seq(&'static str),
+}
+
+/// Internal modifier and typematic tracking state for Scan Code Set 1 decoding.
 #[derive(Debug, Clone, Copy)]
 pub struct KeyboardState {
     pub shift: bool,
@@ -75,7 +82,15 @@ pub struct KeyboardState {
     pub ctrl: bool,
     pub alt: bool,
     pub extended: bool,
+    pressed: u128,
+    ext_pressed: u128,
+    last_repeat_key: u16,
+    last_repeat_us: u64,
+    repeat_started: bool,
 }
+
+const TYPEMATIC_INITIAL_DELAY_US: u64 = 400_000;
+const TYPEMATIC_REPEAT_INTERVAL_US: u64 = 50_000;
 
 impl KeyboardState {
     pub const fn new() -> Self {
@@ -85,49 +100,136 @@ impl KeyboardState {
             ctrl: false,
             alt: false,
             extended: false,
+            pressed: 0,
+            ext_pressed: 0,
+            last_repeat_key: 0xFFFF,
+            last_repeat_us: 0,
+            repeat_started: false,
         }
     }
 
     /// Processes a single raw scan code and updates state, returning an ASCII
     /// character if a printable or control key event occurred.
     pub fn process_scancode(&mut self, scancode: u8) -> Option<char> {
+        match self.process_scancode_output(scancode, None) {
+            Some(KeyOutput::Char(c)) => Some(c),
+            Some(KeyOutput::Seq(s)) => s.chars().next(),
+            None => None,
+        }
+    }
+
+    /// Processes a single raw scan code with optional monotonic microsecond timestamp
+    /// for typematic/duplicate keystroke suppression, returning either a single `char`
+    /// or an ANSI escape sequence.
+    pub fn process_scancode_output(&mut self, scancode: u8, now_us: Option<u64>) -> Option<KeyOutput> {
         // Handle extended prefix (0xE0)
         if scancode == 0xE0 {
             self.extended = true;
             return None;
         }
 
-        // If extended sequence active
-        if self.extended {
-            self.extended = false;
-            // Handled extended release or special keys
-            match scancode {
-                0x1D => { self.ctrl = true; return None; }       // Right Ctrl press
-                0x9D => { self.ctrl = false; return None; }      // Right Ctrl release
-                0x38 => { self.alt = true; return None; }        // Right Alt press
-                0xB8 => { self.alt = false; return None; }       // Right Alt release
-                0x48 => return Some('\x10'),                     // Up Arrow (mapped to DLE 0x10)
-                0x50 => return Some('\x0E'),                     // Down Arrow (mapped to SO 0x0E)
-                0x4B => return Some('\x02'),                     // Left Arrow (mapped to STX 0x02)
-                0x4D => return Some('\x06'),                     // Right Arrow (mapped to ACK 0x06)
-                _ => return None,
-            }
-        }
+        let is_extended = self.extended;
+        self.extended = false;
 
         // Check for Break code (Key Release: bit 7 set)
         if (scancode & 0x80) != 0 {
             let make_code = scancode & 0x7F;
-            match make_code {
-                0x2A | 0x36 => self.shift = false, // Left / Right Shift released
-                0x1D => self.ctrl = false,         // Ctrl released
-                0x38 => self.alt = false,          // Alt released
-                _ => {}
+            let bit = 1u128 << make_code;
+            if is_extended {
+                self.ext_pressed &= !bit;
+            } else {
+                self.pressed &= !bit;
+            }
+            let key_id = ((is_extended as u16) << 8) | (make_code as u16);
+            if self.last_repeat_key == key_id {
+                self.last_repeat_key = 0xFFFF;
+                self.repeat_started = false;
+            }
+
+            if is_extended {
+                match make_code {
+                    0x1D => self.ctrl = false, // Right Ctrl release
+                    0x38 => self.alt = false,  // Right Alt release
+                    _ => {}
+                }
+            } else {
+                match make_code {
+                    0x2A | 0x36 => self.shift = false, // Left / Right Shift released
+                    0x1D => self.ctrl = false,         // Ctrl released
+                    0x38 => self.alt = false,          // Alt released
+                    _ => {}
+                }
             }
             return None;
         }
 
-        // Handle Make codes (Key Press: bit 7 clear)
-        match scancode {
+        // Typematic / duplicate make-code filtering when timestamp is provided
+        let make_code = scancode & 0x7F;
+        let bit = 1u128 << make_code;
+        let key_id = ((is_extended as u16) << 8) | (make_code as u16);
+        let is_modifier_or_lock = (!is_extended && matches!(make_code, 0x2A | 0x36 | 0x1D | 0x38 | 0x3A))
+            || (is_extended && matches!(make_code, 0x1D | 0x38));
+
+        if let Some(t) = now_us {
+            let already_pressed = if is_extended {
+                (self.ext_pressed & bit) != 0
+            } else {
+                (self.pressed & bit) != 0
+            };
+
+            if already_pressed {
+                if is_modifier_or_lock || self.last_repeat_key != key_id {
+                    return None;
+                }
+                let elapsed = t.saturating_sub(self.last_repeat_us);
+                if !self.repeat_started {
+                    if elapsed < TYPEMATIC_INITIAL_DELAY_US {
+                        return None;
+                    }
+                    self.repeat_started = true;
+                    self.last_repeat_us = t;
+                } else {
+                    if elapsed < TYPEMATIC_REPEAT_INTERVAL_US {
+                        return None;
+                    }
+                    self.last_repeat_us = t;
+                }
+            } else {
+                if is_extended {
+                    self.ext_pressed |= bit;
+                } else {
+                    self.pressed |= bit;
+                }
+                if !is_modifier_or_lock {
+                    self.last_repeat_key = key_id;
+                    self.last_repeat_us = t;
+                    self.repeat_started = false;
+                }
+            }
+        }
+
+        // Handle extended Make codes (0xE0 prefix)
+        if is_extended {
+            return match make_code {
+                0x1D => { self.ctrl = true; None }              // Right Ctrl press
+                0x38 => { self.alt = true; None }               // Right Alt press
+                0x48 => Some(KeyOutput::Seq("\x1b[A")),         // Up Arrow
+                0x50 => Some(KeyOutput::Seq("\x1b[B")),         // Down Arrow
+                0x4D => Some(KeyOutput::Seq("\x1b[C")),         // Right Arrow
+                0x4B => Some(KeyOutput::Seq("\x1b[D")),         // Left Arrow
+                0x47 => Some(KeyOutput::Seq("\x1b[H")),         // Home
+                0x4F => Some(KeyOutput::Seq("\x1b[F")),         // End
+                0x53 => Some(KeyOutput::Seq("\x1b[3~")),        // Delete
+                0x49 => Some(KeyOutput::Seq("\x1b[5~")),        // Page Up
+                0x51 => Some(KeyOutput::Seq("\x1b[6~")),        // Page Down
+                0x1C => Some(KeyOutput::Char('\n')),            // Keypad Enter
+                0x35 => Some(KeyOutput::Char('/')),             // Keypad /
+                _ => None,
+            };
+        }
+
+        // Handle standard Make codes (bit 7 clear)
+        match make_code {
             0x2A | 0x36 => {
                 self.shift = true;
                 None
@@ -147,20 +249,19 @@ impl KeyboardState {
             }
             0x3E => {
                 // F4 key (make code 0x3E)
-                // If Ctrl is held down, return a dedicated sentinel for Ctrl+F4: '\x14' (DC4 = 0x14)
                 if self.ctrl {
-                    Some('\x14')
+                    Some(KeyOutput::Char('\x14'))
                 } else {
-                    Some('\u{F004}') // Unicode private use area for F4
+                    Some(KeyOutput::Char('\u{F004}'))
                 }
             }
-            0x1C => Some('\n'),     // Enter
-            0x0E => Some('\x08'),   // Backspace
-            0x0F => Some('\t'),     // Tab
-            0x01 => Some('\x1B'),   // Escape
-            0x39 => Some(' '),      // Spacebar
-            // Printable characters
-            code => self.translate_printable(code),
+            0x1C => Some(KeyOutput::Char('\n')),     // Enter
+            0x0E => Some(KeyOutput::Char('\x08')),   // Backspace
+            0x0F => Some(KeyOutput::Char('\t')),     // Tab
+            0x01 => Some(KeyOutput::Char('\x1B')),   // Escape
+            0x39 => Some(KeyOutput::Char(' ')),      // Spacebar
+            // Printable & Ctrl+<key> characters
+            code => self.translate_printable(code).map(KeyOutput::Char),
         }
     }
 
@@ -200,10 +301,24 @@ impl KeyboardState {
         };
 
         if let Some(ch) = letter {
+            if self.ctrl {
+                return Some((((ch as u8) - b'a') + 1) as char);
+            }
             return if is_uppercase {
                 Some(ch.to_ascii_uppercase())
             } else {
                 Some(ch)
+            };
+        }
+
+        if self.ctrl {
+            return match code {
+                0x1A => Some('\x1B'), // Ctrl+[
+                0x2B => Some('\x1C'), // Ctrl+\
+                0x1B => Some('\x1D'), // Ctrl+]
+                0x07 => Some('\x1E'), // Ctrl+^ / Ctrl+6
+                0x0C => Some('\x1F'), // Ctrl+_ / Ctrl+-
+                _ => None,
             };
         }
 
@@ -359,8 +474,15 @@ pub fn poll_try() {
                 break;
             };
             let byte = unsafe { inb(DATA_PORT) };
-            if let Some(ch) = kbd.process_scancode(byte) {
-                ring.push(ch);
+            let now_us = crate::perf::tsc::uptime_us();
+            match kbd.process_scancode_output(byte, Some(now_us)) {
+                Some(KeyOutput::Char(ch)) => ring.push(ch),
+                Some(KeyOutput::Seq(seq)) => {
+                    for ch in seq.chars() {
+                        ring.push(ch);
+                    }
+                }
+                None => {}
             }
         }
     }
@@ -499,6 +621,35 @@ pub fn run_self_tests() {
     assert_eq!(state.process_scancode(0x1C), Some('\n'), "Expected newline for Enter");
     assert_eq!(state.process_scancode(0x0E), Some('\x08'), "Expected backspace for 0x0E");
     assert_eq!(state.process_scancode(0x39), Some(' '), "Expected space for 0x39");
+
+    // Test 7: Ctrl+<letter> (Ctrl+C -> \x03, Ctrl+D -> \x04, Ctrl+L -> \x0c)
+    state.process_scancode(0x1D); // Left Ctrl press
+    assert_eq!(state.process_scancode(0x2E), Some('\x03'), "Expected Ctrl+C -> \\x03");
+    assert_eq!(state.process_scancode(0x20), Some('\x04'), "Expected Ctrl+D -> \\x04");
+    assert_eq!(state.process_scancode(0x26), Some('\x0c'), "Expected Ctrl+L -> \\x0c");
+    state.process_scancode(0x9D); // Left Ctrl release
+
+    // Test 8: Extended Arrow keys -> ANSI escape sequences
+    state.process_scancode_output(0xE0, None);
+    assert_eq!(state.process_scancode_output(0x48, None), Some(KeyOutput::Seq("\x1b[A")));
+    state.process_scancode_output(0xE0, None);
+    assert_eq!(state.process_scancode_output(0x50, None), Some(KeyOutput::Seq("\x1b[B")));
+    state.process_scancode_output(0xE0, None);
+    assert_eq!(state.process_scancode_output(0x4D, None), Some(KeyOutput::Seq("\x1b[C")));
+    state.process_scancode_output(0xE0, None);
+    assert_eq!(state.process_scancode_output(0x4B, None), Some(KeyOutput::Seq("\x1b[D")));
+
+    // Test 9: PS/2 typematic/duplicate keystroke suppression & break reset
+    let mut tstate = KeyboardState::new();
+    assert_eq!(tstate.process_scancode_output(0x26, Some(100_000)), Some(KeyOutput::Char('l')));
+    // Duplicate make within <400ms must be suppressed
+    assert_eq!(tstate.process_scancode_output(0x26, Some(150_000)), None);
+    assert_eq!(tstate.process_scancode_output(0x26, Some(300_000)), None);
+    // After break code, next press is immediate
+    assert_eq!(tstate.process_scancode_output(0xA6, Some(310_000)), None);
+    assert_eq!(tstate.process_scancode_output(0x26, Some(320_000)), Some(KeyOutput::Char('l')));
+    // Long hold (>=400ms) repeats cleanly
+    assert_eq!(tstate.process_scancode_output(0x26, Some(750_000)), Some(KeyOutput::Char('l')));
 
     println!("[KEYBOARD] All PS/2 keyboard self-tests passed successfully!");
 }

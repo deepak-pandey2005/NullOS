@@ -45,6 +45,8 @@ pub struct UsbKeyboardState {
     pub prev_modifiers: u8,
     /// 6-key array from the previous report.
     pub prev_keys: [u8; 6],
+    /// CapsLock toggle state.
+    pub caps_lock: bool,
 }
 
 impl UsbKeyboardState {
@@ -53,6 +55,7 @@ impl UsbKeyboardState {
         Self {
             prev_modifiers: 0,
             prev_keys: [0; 6],
+            caps_lock: false,
         }
     }
 
@@ -71,37 +74,60 @@ impl UsbKeyboardState {
         let ctrl = (modifiers & 0x11) != 0;  // Left Ctrl (0x01) or Right Ctrl (0x10)
 
         // Detect newly pressed keys (present in current keys, but absent in prev_keys)
-        for &key in &keys {
-            if key != 0 && !self.prev_keys.contains(&key) {
-                // Check for F4 (USB HID usage 0x3D)
-                let ch = if key == 0x3D && ctrl {
-                    Some('\x14') // Ctrl+F4 shortcut sentinel (DC4 = 0x14)
-                } else if key == 0x3D {
-                    Some('\u{F004}')
-                } else {
-                    hid_usage_to_char(key, shift)
-                };
+        for (idx, &key) in keys.iter().enumerate() {
+            if key == 0 || keys[..idx].contains(&key) || self.prev_keys.contains(&key) {
+                continue;
+            }
 
-                if let Some(ch) = ch {
-                    // Buffer character for interactive shell
-                    if let Some(mut q) = USB_CHAR_QUEUE.try_lock() {
+            // CapsLock (USB HID usage 0x39)
+            if key == 0x39 {
+                self.caps_lock = !self.caps_lock;
+                continue;
+            }
+
+            // Check for multi-byte ANSI navigation / arrow sequences first
+            if let Some(seq) = hid_usage_to_seq(key) {
+                if let Some(mut q) = USB_CHAR_QUEUE.try_lock() {
+                    for ch in seq.chars() {
                         q.push(ch);
                     }
-
-                    // Push to Desktop Window Manager input queue
-                    INPUT_QUEUE.try_push(InputEvent::Key {
-                        scancode: key,
-                        character: Some(ch),
-                        pressed: true,
-                    });
                 }
+                INPUT_QUEUE.try_push(InputEvent::Key {
+                    scancode: key,
+                    character: seq.chars().next(),
+                    pressed: true,
+                });
+                continue;
+            }
+
+            // Check for F4 (USB HID usage 0x3D) or single character
+            let ch = if key == 0x3D && ctrl {
+                Some('\x14') // Ctrl+F4 shortcut sentinel (DC4 = 0x14)
+            } else if key == 0x3D {
+                Some('\u{F004}')
+            } else {
+                hid_usage_to_char_with_mods(key, shift, ctrl, self.caps_lock)
+            };
+
+            if let Some(ch) = ch {
+                // Buffer character for interactive shell
+                if let Some(mut q) = USB_CHAR_QUEUE.try_lock() {
+                    q.push(ch);
+                }
+
+                // Push to Desktop Window Manager input queue
+                INPUT_QUEUE.try_push(InputEvent::Key {
+                    scancode: key,
+                    character: Some(ch),
+                    pressed: true,
+                });
             }
         }
 
         // Detect released keys
         for &old_key in &self.prev_keys {
             if old_key != 0 && !keys.contains(&old_key) {
-                let ch = hid_usage_to_char(old_key, shift);
+                let ch = hid_usage_to_char_with_mods(old_key, shift, ctrl, self.caps_lock);
                 INPUT_QUEUE.try_push(InputEvent::Key {
                     scancode: old_key,
                     character: ch,
@@ -184,6 +210,48 @@ pub fn has_data() -> bool {
 /// Reads a pending character from the USB keyboard input queue, if one is available.
 pub fn read_char() -> Option<char> {
     USB_CHAR_QUEUE.lock().pop()
+}
+
+/// Translates USB HID navigation/arrow key usage IDs to ANSI escape sequences.
+pub fn hid_usage_to_seq(usage: u8) -> Option<&'static str> {
+    match usage {
+        0x4A => Some("\x1b[H"),  // Home
+        0x4B => Some("\x1b[5~"), // Page Up
+        0x4C => Some("\x1b[3~"), // Delete Forward
+        0x4D => Some("\x1b[F"),  // End
+        0x4E => Some("\x1b[6~"), // Page Down
+        0x4F => Some("\x1b[C"),  // Right Arrow
+        0x50 => Some("\x1b[D"),  // Left Arrow
+        0x51 => Some("\x1b[B"),  // Down Arrow
+        0x52 => Some("\x1b[A"),  // Up Arrow
+        0x58 => Some("\n"),      // Keypad Enter
+        _ => None,
+    }
+}
+
+/// Translates a standard USB HID Keyboard Usage ID to its corresponding ASCII character,
+/// accounting for `shift`, `ctrl`, and `caps_lock` modifier states.
+pub fn hid_usage_to_char_with_mods(usage: u8, shift: bool, ctrl: bool, caps_lock: bool) -> Option<char> {
+    if ctrl {
+        return match usage {
+            0x04..=0x1D => Some(((usage - 0x04) + 1) as char), // Ctrl+A..Z -> 0x01..0x1A
+            0x2F => Some('\x1B'),                              // Ctrl+[
+            0x31 => Some('\x1C'),                              // Ctrl+\
+            0x30 => Some('\x1D'),                              // Ctrl+]
+            0x23 => Some('\x1E'),                              // Ctrl+6 / ^
+            0x2D => Some('\x1F'),                              // Ctrl+- / _
+            _ => None,
+        };
+    }
+
+    match usage {
+        // Letters A-Z (Shift XOR CapsLock)
+        0x04..=0x1D => {
+            let base = if shift ^ caps_lock { b'A' } else { b'a' };
+            Some((base + (usage - 0x04)) as char)
+        }
+        _ => hid_usage_to_char(usage, shift),
+    }
 }
 
 /// Translates a standard USB HID Keyboard Usage ID to its corresponding ASCII character.

@@ -451,27 +451,30 @@ impl XhciController {
         // Poll event ring for transfer events
         while let Some(event) = self.poll_event() {
             if event.trb_type() == TRB_TYPE_TRANSFER_EVENT {
+                let cc = event.completion_code();
                 let slot_id = event.slot_id();
                 let ep_id = event.endpoint_id();
 
                 if let Some(dev) = self.devices.iter_mut().find(|d| d.slot_id == slot_id && d.ep_in_dci == ep_id) {
                     if let Some(ref buf_frame) = dev.ep_in_buf {
-                        let buf_ptr = buf_frame.start_address().as_u64() as *const u8;
-                        if dev.is_keyboard {
-                            let mut report = [0u8; 8];
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(buf_ptr, report.as_mut_ptr(), 8);
-                            }
-                            if let Some(mut kbd) = USB_KEYBOARD.try_lock() {
-                                kbd.process_report(&report);
-                            }
-                        } else if dev.is_mouse {
-                            let mut report = [0u8; 4];
-                            unsafe {
-                                core::ptr::copy_nonoverlapping(buf_ptr, report.as_mut_ptr(), 4);
-                            }
-                            if let Some(mut mouse) = USB_MOUSE.try_lock() {
-                                mouse.process_report(&report);
+                        if cc == 1 || cc == 13 {
+                            let buf_ptr = buf_frame.start_address().as_u64() as *const u8;
+                            if dev.is_keyboard {
+                                let mut report = [0u8; 8];
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(buf_ptr, report.as_mut_ptr(), 8);
+                                }
+                                if let Some(mut kbd) = USB_KEYBOARD.try_lock() {
+                                    kbd.process_report(&report);
+                                }
+                            } else if dev.is_mouse {
+                                let mut report = [0u8; 4];
+                                unsafe {
+                                    core::ptr::copy_nonoverlapping(buf_ptr, report.as_mut_ptr(), 4);
+                                }
+                                if let Some(mut mouse) = USB_MOUSE.try_lock() {
+                                    mouse.process_report(&report);
+                                }
                             }
                         }
 
