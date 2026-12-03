@@ -1191,7 +1191,40 @@ fn syscall_dispatcher_inner(
             let nsec = unsafe { *req_ptr.add(1) };
             let ms = (sec * 1000) + (nsec / 1_000_000);
             if ms > 0 {
-                crate::arch::x86_64::apic::sleep(ms);
+                let start = crate::arch::x86_64::apic::get_ticks();
+                let cur_pid = current_pid();
+                while crate::arch::x86_64::apic::get_ticks().saturating_sub(start) < ms {
+                    let (terminated, is_child) = {
+                        let table = super::process::PROCESS_TABLE.lock();
+                        match table.get(cur_pid) {
+                            Some(p) => (
+                                matches!(
+                                    p.state,
+                                    super::process::ProcessState::Zombie(_)
+                                        | super::process::ProcessState::Terminated
+                                ),
+                                p.pid != super::process::ProcessId::INIT
+                                    && p.parent_pid.is_some()
+                                    && p.parent_pid != Some(super::process::ProcessId::INIT),
+                            ),
+                            None => (true, false),
+                        }
+                    };
+                    if terminated {
+                        super::exit();
+                    }
+                    if crate::fs::initramfs::console_try_consume_sigint() {
+                        if crate::fs::initramfs::console_echo_enabled() {
+                            crate::print!("^C\n");
+                        }
+                        if is_child {
+                            super::process::exit_process(cur_pid, 130);
+                            super::exit();
+                        }
+                        return (-4i64) as u64; // -EINTR
+                    }
+                    super::yield_now();
+                }
             }
             0
         }

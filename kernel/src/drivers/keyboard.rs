@@ -420,6 +420,14 @@ impl<const N: usize> CharRing<N> {
         Some(ch)
     }
 
+    pub fn peek(&self) -> Option<char> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.buf[self.head])
+        }
+    }
+
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -518,6 +526,18 @@ pub fn read_scancode() -> Option<u8> {
 pub fn read_char() -> Option<char> {
     poll_try();
     KBD_RX_RING.lock().pop()
+}
+
+/// Checks if the next pending character in `KBD_RX_RING` equals `target`, and if so consumes it.
+pub fn try_consume_char(target: char) -> bool {
+    poll_try();
+    let mut ring = KBD_RX_RING.lock();
+    if ring.peek() == Some(target) {
+        ring.pop();
+        true
+    } else {
+        false
+    }
 }
 
 /// Enables the PS/2 2nd port (auxiliary mouse device) on the 8042 controller.

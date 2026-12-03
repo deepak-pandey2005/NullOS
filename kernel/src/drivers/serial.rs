@@ -88,6 +88,14 @@ impl<const N: usize> ByteRing<N> {
         Some(b)
     }
 
+    fn peek(&self) -> Option<u8> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.buf[self.head])
+        }
+    }
+
     fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -147,6 +155,18 @@ pub fn has_byte() -> bool {
 pub fn read_byte() -> Option<u8> {
     poll_try();
     SERIAL_RX_RING.lock().pop()
+}
+
+/// Checks if the next pending byte in COM1 RX ring equals `target`, and if so consumes it.
+pub fn try_consume_byte(target: u8) -> bool {
+    poll_try();
+    let mut ring = SERIAL_RX_RING.lock();
+    if ring.peek() == Some(target) {
+        ring.pop();
+        true
+    } else {
+        false
+    }
 }
 
 /// Write a single byte to COM1, busy-waiting until the transmit buffer is empty.

@@ -376,6 +376,7 @@ impl ConsoleDevice {
 
 static CONSOLE_ECHO: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 static CONSOLE_ICRNL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+static CONSOLE_ISIG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 static CONSOLE_TERMIOS: crate::sync::Spinlock<Option<[u32; 15]>> = crate::sync::Spinlock::new(None);
 
 /// Returns whether terminal ECHO is currently enabled via termios.
@@ -386,6 +387,20 @@ pub fn console_echo_enabled() -> bool {
 /// Returns whether terminal ICRNL (`\r` -> `\n` input translation) is currently enabled via termios.
 pub fn console_icrnl_enabled() -> bool {
     CONSOLE_ICRNL.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Returns whether terminal ISIG (`Ctrl+C` signal generation) is currently enabled via termios.
+pub fn console_isig_enabled() -> bool {
+    CONSOLE_ISIG.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Checks if Ctrl+C (`0x03`) is the next pending byte on serial or PS/2 keyboard and consumes it.
+pub fn console_try_consume_sigint() -> bool {
+    if !console_isig_enabled() {
+        return false;
+    }
+    crate::drivers::serial::try_consume_byte(0x03)
+        || crate::drivers::keyboard::try_consume_char('\x03')
 }
 
 impl Inode for ConsoleDevice {
@@ -416,6 +431,26 @@ impl Inode for ConsoleDevice {
             };
 
             if let Some(mut b) = ch {
+                if b == 0x03 && console_isig_enabled() {
+                    if console_echo_enabled() {
+                        crate::print!("^C\n");
+                    }
+                    let cur_pid = crate::task::syscall::current_pid();
+                    let is_child = {
+                        let table = crate::task::process::PROCESS_TABLE.lock();
+                        table.get(cur_pid).map_or(false, |p| {
+                            p.pid != crate::task::process::ProcessId::INIT
+                                && p.parent_pid.is_some()
+                                && p.parent_pid != Some(crate::task::process::ProcessId::INIT)
+                        })
+                    };
+                    if is_child {
+                        crate::task::process::exit_process(cur_pid, 130);
+                        crate::task::exit();
+                    }
+                    buf[0] = b'\n';
+                    return Ok(1);
+                }
                 if b == b'\r' && console_icrnl_enabled() {
                     b = b'\n';
                 }
@@ -518,6 +553,7 @@ impl Inode for ConsoleDevice {
                         core::ptr::copy_nonoverlapping(arg as *const u8, t.as_mut_ptr() as *mut u8, 60);
                     }
                     CONSOLE_ICRNL.store((t[0] & 0o000400) != 0, core::sync::atomic::Ordering::Relaxed);
+                    CONSOLE_ISIG.store((t[3] & 0o000001) != 0, core::sync::atomic::Ordering::Relaxed);
                     CONSOLE_ECHO.store((t[3] & 0o000010) != 0, core::sync::atomic::Ordering::Relaxed);
                     *CONSOLE_TERMIOS.lock() = Some(t);
                 }

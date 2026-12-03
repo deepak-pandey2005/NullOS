@@ -299,7 +299,34 @@ pub fn waitpid(parent_pid: ProcessId, target: Option<ProcessId>) -> Result<(Proc
             } else if table.get(parent_pid).map_or(true, |p| p.children.is_empty()) {
                 return Err("No child processes to wait for (ECHILD)");
             } else {
-                // Children exist, but none have exited yet. Drop lock and yield CPU.
+                // Children exist, but none have exited yet. Check for Ctrl+C (SIGINT) on console
+                // (never from init PID 1, which supervises the top-level shell).
+                if parent_pid != ProcessId::INIT && crate::fs::initramfs::console_try_consume_sigint() {
+                    if crate::fs::initramfs::console_echo_enabled() {
+                        crate::print!("^C\n");
+                    }
+                    let matching: Vec<ProcessId> = table
+                        .get(parent_pid)
+                        .map(|p| {
+                            p.children
+                                .iter()
+                                .copied()
+                                .filter(|&cid| target.map_or(true, |t| t == cid) && cid != ProcessId::INIT)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    for cid in matching {
+                        reparent_children_to_init(&mut table, cid);
+                        if let Some(child) = table.get_mut(cid) {
+                            if !matches!(child.state, ProcessState::Zombie(_) | ProcessState::Terminated) {
+                                child.state = ProcessState::Zombie(130);
+                                child.exit_code = Some(130);
+                            }
+                        }
+                    }
+                    continue;
+                }
+                // Drop lock and yield CPU.
                 drop(table);
                 super::yield_now();
                 continue;
