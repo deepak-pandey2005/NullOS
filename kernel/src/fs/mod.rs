@@ -25,6 +25,7 @@ pub mod ext2;
 pub mod fat32;
 pub mod fd;
 pub mod initramfs;
+pub mod procfs;
 pub mod tar;
 pub mod vfs;
 
@@ -82,6 +83,13 @@ pub fn init(initramfs_data: Option<&[u8]>) {
     if let Err(e) = VFS.mount("/", ramfs) {
         println!("[FS] Failed to mount root filesystem: {:?}", e);
         return;
+    }
+
+    // Mount dynamic ProcFs at "/proc"
+    if let Err(e) = VFS.mount("/proc", Arc::new(procfs::ProcFs::new())) {
+        println!("[FS] Failed to mount /proc filesystem: {:?}", e);
+    } else {
+        println!("[FS] Mounted dynamic ProcFs at \"/proc\".");
     }
 
     println!("[FS] Virtual File System (VFS) active.");

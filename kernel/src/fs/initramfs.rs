@@ -1326,6 +1326,8 @@ impl RamFs {
         self.root.insert_dir("disk", disk);
         let mnt = Arc::new(RamDirectory::new(0o755));
         self.root.insert_dir("mnt", mnt);
+        let proc_dir = Arc::new(RamDirectory::new(0o555));
+        self.root.insert_dir("proc", proc_dir);
 
         // Create root files
         self.root.insert_child(
