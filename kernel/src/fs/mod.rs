@@ -25,6 +25,7 @@ pub mod ext2;
 pub mod fat32;
 pub mod fd;
 pub mod initramfs;
+pub mod memfd;
 pub mod procfs;
 pub mod tar;
 pub mod vfs;

@@ -1,0 +1,9 @@
+
+prefix=/home/deepak/OPENSOURCE/NullOS/ports/sysroot-musl
+includedir=${prefix}/include
+datarootdir=${prefix}/share
+pkgdatadir=${pc_sysrootdir}${datarootdir}/wayland-protocols
+
+Name: Wayland Protocols
+Description: Wayland protocol files
+Version: 1.50

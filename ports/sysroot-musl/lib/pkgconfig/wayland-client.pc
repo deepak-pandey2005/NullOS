@@ -1,0 +1,13 @@
+prefix=/home/deepak/OPENSOURCE/NullOS/ports/sysroot-musl
+includedir=${prefix}/include
+libdir=${prefix}/lib
+
+datarootdir=${prefix}/share
+pkgdatadir=${pc_sysrootdir}${datarootdir}/wayland
+
+Name: Wayland Client
+Description: Wayland client side library
+Version: 1.26.0
+Requires: libffi
+Libs: -L${libdir} -lwayland-client -lm -pthread -lrt
+Cflags: -I${includedir} -pthread

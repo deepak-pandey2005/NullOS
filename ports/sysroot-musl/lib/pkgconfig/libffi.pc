@@ -1,0 +1,11 @@
+prefix=/home/deepak/OPENSOURCE/NullOS/ports/sysroot-musl
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+toolexeclibdir=${libdir}/../lib
+includedir=${prefix}/include
+
+Name: libffi
+Description: Library supporting Foreign Function Interfaces
+Version: 3.8.2
+Libs: -L${toolexeclibdir} -lffi
+Cflags: -I${includedir}

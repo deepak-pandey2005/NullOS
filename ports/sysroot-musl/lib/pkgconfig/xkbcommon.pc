@@ -1,0 +1,14 @@
+prefix=/home/deepak/OPENSOURCE/NullOS/ports/sysroot-musl
+includedir=${prefix}/include
+libdir=${prefix}/lib
+
+xkb_root=/usr/share/xkeyboard-config-2
+xkb_extra_path=/home/deepak/OPENSOURCE/NullOS/ports/sysroot-musl/etc/xkb
+xkb_unversioned_extensions_path=/usr/share/xkeyboard-config.d
+xkb_versioned_extensions_path=/usr/share/xkeyboard-config-2.d
+
+Name: xkbcommon
+Description: XKB API common to servers and clients
+Version: 1.14.0-beta2
+Libs: -L${libdir} -lxkbcommon
+Cflags: -I${includedir}

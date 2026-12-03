@@ -127,6 +127,16 @@ impl PipeBuffer {
     pub fn is_eof(&self) -> bool {
         self.writers == 0 && self.count == 0
     }
+
+    #[inline]
+    pub fn close_reader(&mut self) {
+        self.readers = self.readers.saturating_sub(1);
+    }
+
+    #[inline]
+    pub fn close_writer(&mut self) {
+        self.writers = self.writers.saturating_sub(1);
+    }
 }
 
 /// Reading end of an anonymous pipe implementing `Inode`.

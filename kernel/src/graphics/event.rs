@@ -144,6 +144,13 @@ impl EventQueue {
 
 pub static INPUT_QUEUE: EventQueue = EventQueue::new();
 
+pub fn has_raw_input() -> bool {
+    !INPUT_QUEUE.events.lock().buf.is_empty()
+        || crate::drivers::usb::has_data()
+        || crate::drivers::keyboard::has_data()
+        || crate::drivers::serial::has_byte()
+}
+
 fn btn_code(b: MouseButton) -> u32 {
     match b {
         MouseButton::Left => 0,

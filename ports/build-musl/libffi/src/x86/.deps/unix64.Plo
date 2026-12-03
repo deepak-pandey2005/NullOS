@@ -1,0 +1,9 @@
+src/x86/unix64.lo: ../../libffi/src/x86/unix64.S fficonfig.h \
+ include/ffi.h include/ffitarget.h ../../libffi/include/ffi_cfi.h \
+ ../../libffi/src/x86/internal64.h ../../libffi/src/x86/asmnames.h
+fficonfig.h:
+include/ffi.h:
+include/ffitarget.h:
+../../libffi/include/ffi_cfi.h:
+../../libffi/src/x86/internal64.h:
+../../libffi/src/x86/asmnames.h:

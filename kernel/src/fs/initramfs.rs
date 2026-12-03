@@ -1393,6 +1393,10 @@ impl RamFs {
         input_dir.insert_child("event0", Arc::new(crate::fs::devfs::EvdevDevice::new(alloc_inode_num())));
         dev.insert_dir("input", input_dir);
 
+        // Create /dev/shm directory for POSIX shm_open()
+        let shm_dir = Arc::new(RamDirectory::new(0o777));
+        dev.insert_dir("shm", shm_dir);
+
         self.root.insert_dir("dev", dev);
 
         // Create /etc directory and files

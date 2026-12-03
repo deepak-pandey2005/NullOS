@@ -1,0 +1,20 @@
+src/prep_cif.lo: ../../libffi/src/prep_cif.c include/ffi.h \
+ include/ffitarget.h /usr/lib/musl/include/stddef.h \
+ /usr/lib/musl/include/bits/alltypes.h /usr/lib/musl/include/limits.h \
+ /usr/lib/musl/include/features.h /usr/lib/musl/include/bits/limits.h \
+ ../../libffi/include/ffi_common.h fficonfig.h \
+ /usr/lib/musl/include/alloca.h /usr/lib/musl/include/string.h \
+ /usr/lib/musl/include/strings.h /usr/lib/musl/include/stdlib.h
+include/ffi.h:
+include/ffitarget.h:
+/usr/lib/musl/include/stddef.h:
+/usr/lib/musl/include/bits/alltypes.h:
+/usr/lib/musl/include/limits.h:
+/usr/lib/musl/include/features.h:
+/usr/lib/musl/include/bits/limits.h:
+../../libffi/include/ffi_common.h:
+fficonfig.h:
+/usr/lib/musl/include/alloca.h:
+/usr/lib/musl/include/string.h:
+/usr/lib/musl/include/strings.h:
+/usr/lib/musl/include/stdlib.h:

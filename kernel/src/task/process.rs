@@ -35,6 +35,7 @@ use crate::sync::Spinlock;
 use crate::task::thread::ThreadId;
 use alloc::collections::BTreeMap;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -115,6 +116,9 @@ pub struct Process {
     pub cwd: String,
     /// Exit status code recorded upon termination.
     pub exit_code: Option<i32>,
+    /// Pinned `memfd_create` inodes mapped via `mmap(..., MAP_SHARED, fd, ...)` so their
+    /// physical frames remain valid even after `close(fd)` until process teardown.
+    pub mapped_memfds: Spinlock<Vec<Arc<dyn crate::fs::vfs::Inode>>>,
 }
 
 impl Process {
@@ -134,6 +138,7 @@ impl Process {
             fd_table: crate::fs::fd::FileDescriptorTable::new(),
             cwd: String::from("/"),
             exit_code: None,
+            mapped_memfds: Spinlock::new(Vec::new()),
         })
     }
 }
@@ -641,6 +646,7 @@ pub fn fork_current_process() -> Result<u64, i64> {
             fd_table: child_fds,
             cwd: child_cwd,
             exit_code: None,
+            mapped_memfds: Spinlock::new(Vec::new()),
         };
         child.state = ProcessState::Running;
         table.insert(child);

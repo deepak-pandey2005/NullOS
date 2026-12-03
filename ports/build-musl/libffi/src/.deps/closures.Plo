@@ -1,0 +1,59 @@
+src/closures.lo: ../../libffi/src/closures.c fficonfig.h include/ffi.h \
+ include/ffitarget.h /usr/lib/musl/include/stddef.h \
+ /usr/lib/musl/include/bits/alltypes.h /usr/lib/musl/include/limits.h \
+ /usr/lib/musl/include/features.h /usr/lib/musl/include/bits/limits.h \
+ ../../libffi/include/ffi_common.h /usr/lib/musl/include/alloca.h \
+ /usr/lib/musl/include/string.h /usr/lib/musl/include/strings.h \
+ ../../libffi/include/tramp.h /usr/lib/musl/include/sys/types.h \
+ /usr/lib/musl/include/endian.h /usr/lib/musl/include/sys/select.h \
+ /usr/lib/musl/include/sys/stat.h /usr/lib/musl/include/bits/stat.h \
+ /usr/lib/musl/include/fcntl.h /usr/lib/musl/include/bits/fcntl.h \
+ /usr/lib/musl/include/errno.h /usr/lib/musl/include/bits/errno.h \
+ /usr/lib/musl/include/unistd.h /usr/lib/musl/include/stdio.h \
+ /usr/lib/musl/include/mntent.h /usr/lib/musl/include/sys/param.h \
+ /usr/lib/musl/include/sys/resource.h /usr/lib/musl/include/sys/time.h \
+ /usr/lib/musl/include/bits/resource.h /usr/lib/musl/include/pthread.h \
+ /usr/lib/musl/include/sched.h /usr/lib/musl/include/time.h \
+ /usr/lib/musl/include/sys/mman.h /usr/lib/musl/include/bits/mman.h \
+ /usr/lib/musl/include/sys/statfs.h /usr/lib/musl/include/sys/statvfs.h \
+ /usr/lib/musl/include/bits/statfs.h /usr/lib/musl/include/stdlib.h \
+ ../../libffi/src/dlmalloc.c
+fficonfig.h:
+include/ffi.h:
+include/ffitarget.h:
+/usr/lib/musl/include/stddef.h:
+/usr/lib/musl/include/bits/alltypes.h:
+/usr/lib/musl/include/limits.h:
+/usr/lib/musl/include/features.h:
+/usr/lib/musl/include/bits/limits.h:
+../../libffi/include/ffi_common.h:
+/usr/lib/musl/include/alloca.h:
+/usr/lib/musl/include/string.h:
+/usr/lib/musl/include/strings.h:
+../../libffi/include/tramp.h:
+/usr/lib/musl/include/sys/types.h:
+/usr/lib/musl/include/endian.h:
+/usr/lib/musl/include/sys/select.h:
+/usr/lib/musl/include/sys/stat.h:
+/usr/lib/musl/include/bits/stat.h:
+/usr/lib/musl/include/fcntl.h:
+/usr/lib/musl/include/bits/fcntl.h:
+/usr/lib/musl/include/errno.h:
+/usr/lib/musl/include/bits/errno.h:
+/usr/lib/musl/include/unistd.h:
+/usr/lib/musl/include/stdio.h:
+/usr/lib/musl/include/mntent.h:
+/usr/lib/musl/include/sys/param.h:
+/usr/lib/musl/include/sys/resource.h:
+/usr/lib/musl/include/sys/time.h:
+/usr/lib/musl/include/bits/resource.h:
+/usr/lib/musl/include/pthread.h:
+/usr/lib/musl/include/sched.h:
+/usr/lib/musl/include/time.h:
+/usr/lib/musl/include/sys/mman.h:
+/usr/lib/musl/include/bits/mman.h:
+/usr/lib/musl/include/sys/statfs.h:
+/usr/lib/musl/include/sys/statvfs.h:
+/usr/lib/musl/include/bits/statfs.h:
+/usr/lib/musl/include/stdlib.h:
+../../libffi/src/dlmalloc.c:

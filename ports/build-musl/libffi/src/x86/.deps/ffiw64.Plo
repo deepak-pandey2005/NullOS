@@ -1,0 +1,26 @@
+src/x86/ffiw64.lo: ../../libffi/src/x86/ffiw64.c include/ffi.h \
+ include/ffitarget.h /usr/lib/musl/include/stddef.h \
+ /usr/lib/musl/include/bits/alltypes.h /usr/lib/musl/include/limits.h \
+ /usr/lib/musl/include/features.h /usr/lib/musl/include/bits/limits.h \
+ ../../libffi/include/ffi_common.h fficonfig.h \
+ /usr/lib/musl/include/alloca.h /usr/lib/musl/include/string.h \
+ /usr/lib/musl/include/strings.h /usr/lib/musl/include/stdlib.h \
+ /usr/lib/musl/include/stdint.h /usr/lib/musl/include/bits/stdint.h \
+ /usr/lib/musl/include/stdbool.h ../../libffi/include/tramp.h
+include/ffi.h:
+include/ffitarget.h:
+/usr/lib/musl/include/stddef.h:
+/usr/lib/musl/include/bits/alltypes.h:
+/usr/lib/musl/include/limits.h:
+/usr/lib/musl/include/features.h:
+/usr/lib/musl/include/bits/limits.h:
+../../libffi/include/ffi_common.h:
+fficonfig.h:
+/usr/lib/musl/include/alloca.h:
+/usr/lib/musl/include/string.h:
+/usr/lib/musl/include/strings.h:
+/usr/lib/musl/include/stdlib.h:
+/usr/lib/musl/include/stdint.h:
+/usr/lib/musl/include/bits/stdint.h:
+/usr/lib/musl/include/stdbool.h:
+../../libffi/include/tramp.h:

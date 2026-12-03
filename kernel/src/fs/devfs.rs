@@ -280,7 +280,7 @@ impl Inode for EvdevDevice {
     }
 
     fn poll(&self) -> u32 {
-        if crate::drivers::keyboard::has_data() || crate::drivers::serial::has_byte() {
+        if event::has_raw_input() {
             POLLIN | POLLOUT
         } else {
             POLLOUT

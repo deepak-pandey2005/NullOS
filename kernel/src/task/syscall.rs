@@ -82,12 +82,44 @@ pub const SYS_GETTID: u64 = 186;
 pub const SYS_FUTEX: u64 = 202;
 /// Linux nanosleep(2) syscall number (35).
 pub const SYS_NANOSLEEP: u64 = 35;
+/// Linux socket(2) syscall number (41).
+pub const SYS_SOCKET: u64 = 41;
+/// Linux connect(2) syscall number (42).
+pub const SYS_CONNECT: u64 = 42;
+/// Linux accept(2) syscall number (43).
+pub const SYS_ACCEPT: u64 = 43;
+/// Linux sendto(2) syscall number (44).
+pub const SYS_SENDTO: u64 = 44;
+/// Linux recvfrom(2) syscall number (45).
+pub const SYS_RECVFROM: u64 = 45;
+/// Linux sendmsg(2) syscall number (46).
+pub const SYS_SENDMSG: u64 = 46;
+/// Linux recvmsg(2) syscall number (47).
+pub const SYS_RECVMSG: u64 = 47;
+/// Linux shutdown(2) syscall number (48).
+pub const SYS_SHUTDOWN: u64 = 48;
+/// Linux bind(2) syscall number (49).
+pub const SYS_BIND: u64 = 49;
+/// Linux listen(2) syscall number (50).
+pub const SYS_LISTEN: u64 = 50;
+/// Linux getsockname(2) syscall number (51).
+pub const SYS_GETSOCKNAME: u64 = 51;
+/// Linux getpeername(2) syscall number (52).
+pub const SYS_GETPEERNAME: u64 = 52;
 /// Linux socketpair(2) syscall number (53).
 pub const SYS_SOCKETPAIR: u64 = 53;
+/// Linux setsockopt(2) syscall number (54).
+pub const SYS_SETSOCKOPT: u64 = 54;
+/// Linux getsockopt(2) syscall number (55).
+pub const SYS_GETSOCKOPT: u64 = 55;
 /// Linux fcntl(2) syscall number (72).
 pub const SYS_FCNTL: u64 = 72;
+/// Linux ftruncate(2) syscall number (77).
+pub const SYS_FTRUNCATE: u64 = 77;
 /// Linux clock_gettime(2) syscall number (228).
 pub const SYS_CLOCK_GETTIME: u64 = 228;
+/// Linux clock_getres(2) syscall number (229).
+pub const SYS_CLOCK_GETRES: u64 = 229;
 
 /// POSIX poll(2) syscall number (7).
 pub const SYS_POLL: u64 = 7;
@@ -101,6 +133,12 @@ pub const SYS_EPOLL_CREATE: u64 = 213;
 pub const SYS_EPOLL_WAIT: u64 = 232;
 /// Linux epoll_ctl(2) syscall number (233).
 pub const SYS_EPOLL_CTL: u64 = 233;
+/// Linux ppoll(2) syscall number (271).
+pub const SYS_PPOLL: u64 = 271;
+/// Linux epoll_pwait(2) syscall number (281).
+pub const SYS_EPOLL_PWAIT: u64 = 281;
+/// Linux signalfd(2) syscall number (282).
+pub const SYS_SIGNALFD: u64 = 282;
 /// Linux timerfd_create(2) syscall number (283).
 pub const SYS_TIMERFD_CREATE: u64 = 283;
 /// Linux eventfd(2) syscall number (284).
@@ -109,10 +147,18 @@ pub const SYS_EVENTFD: u64 = 284;
 pub const SYS_TIMERFD_SETTIME: u64 = 286;
 /// Linux timerfd_gettime(2) syscall number (287).
 pub const SYS_TIMERFD_GETTIME: u64 = 287;
+/// Linux accept4(2) syscall number (288).
+pub const SYS_ACCEPT4: u64 = 288;
+/// Linux signalfd4(2) syscall number (289).
+pub const SYS_SIGNALFD4: u64 = 289;
 /// Linux eventfd2(2) syscall number (290).
 pub const SYS_EVENTFD2: u64 = 290;
 /// Linux epoll_create1(2) syscall number (291).
 pub const SYS_EPOLL_CREATE1: u64 = 291;
+/// Linux getrandom(2) syscall number (318).
+pub const SYS_GETRANDOM: u64 = 318;
+/// Linux memfd_create(2) syscall number (319).
+pub const SYS_MEMFD_CREATE: u64 = 319;
 /// Dynamic linker dlopen syscall number (300).
 pub const SYS_DLOPEN: u64 = 300;
 /// Dynamic linker dlsym syscall number (301).
@@ -192,13 +238,103 @@ pub struct StatBuffer {
     pub st_blocks: i64,
 }
 
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct UserMsgHdr {
+    msg_name: u64,
+    msg_namelen: u32,
+    _pad0: u32,
+    msg_iov: u64,
+    msg_iovlen: u64,
+    msg_control: u64,
+    msg_controllen: u64,
+    msg_flags: i32,
+    _pad1: i32,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+struct UserCmsgHdr {
+    cmsg_len: u64,
+    cmsg_level: i32,
+    cmsg_type: i32,
+}
+
+fn parse_sockaddr_un(addr_ptr: *const u8, addrlen: usize) -> Result<alloc::string::String, u64> {
+    if addr_ptr.is_null() || addrlen < 2 || addrlen > 110 {
+        return Err((-22i64) as u64);
+    }
+    if crate::security::validate_user_buffer(addr_ptr, addrlen).is_err() {
+        return Err((-14i64) as u64);
+    }
+    let bytes = unsafe { core::slice::from_raw_parts(addr_ptr, addrlen) };
+    let family = u16::from_le_bytes([bytes[0], bytes[1]]);
+    if family != 1 {
+        return Err((-97i64) as u64); // -EAFNOSUPPORT
+    }
+    let path_bytes = &bytes[2..];
+    if path_bytes.is_empty() {
+        return Err((-22i64) as u64);
+    }
+    if path_bytes[0] == 0 {
+        // Abstract Unix socket
+        let mut s = alloc::string::String::from("@");
+        for &b in &path_bytes[1..] {
+            if b == 0 {
+                break;
+            }
+            s.push(b as char);
+        }
+        Ok(s)
+    } else {
+        let len = path_bytes.iter().position(|&b| b == 0).unwrap_or(path_bytes.len());
+        match core::str::from_utf8(&path_bytes[..len]) {
+            Ok(s) if !s.is_empty() => Ok(alloc::string::String::from(s)),
+            _ => Err((-22i64) as u64),
+        }
+    }
+}
+
+fn write_sockaddr_un(addr_ptr: *mut u8, addrlen_ptr: *mut u32, path: &str) -> Result<(), u64> {
+    if crate::security::validate_user_buffer(addrlen_ptr as *const u8, 4).is_err() {
+        return Err((-14i64) as u64);
+    }
+    let avail = unsafe { *addrlen_ptr } as usize;
+    if avail < 2 || crate::security::validate_user_buffer(addr_ptr, avail).is_err() {
+        return Err((-14i64) as u64);
+    }
+    let path_bytes = path.as_bytes();
+    let total_needed = 2 + path_bytes.len() + 1;
+    let to_copy = path_bytes.len().min(avail.saturating_sub(3));
+    unsafe {
+        core::ptr::write_bytes(addr_ptr, 0, avail.min(110));
+        let fam = 1u16.to_le_bytes();
+        *addr_ptr = fam[0];
+        *addr_ptr.add(1) = fam[1];
+        if to_copy > 0 {
+            core::ptr::copy_nonoverlapping(path_bytes.as_ptr(), addr_ptr.add(2), to_copy);
+        }
+        *addrlen_ptr = total_needed.min(110) as u32;
+    }
+    Ok(())
+}
+
 /// Handles dynamic memory allocation and page mapping requests from user space.
-pub fn sys_mmap(addr: u64, len: usize, prot: u64, _flags: u64, fd: i32) -> u64 {
+pub fn sys_mmap(addr: u64, len: usize, prot: u64, _flags: u64, fd: i32, offset: usize) -> u64 {
     if len == 0 {
         return u64::MAX;
     }
 
-    // Check if mapping the linear framebuffer device /dev/fb0
+    let num_pages = (len + (PAGE_SIZE_4K as usize) - 1) / (PAGE_SIZE_4K as usize);
+    let mut page_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+    if (prot & PROT_WRITE) != 0 {
+        page_flags |= PageTableFlags::WRITABLE;
+    }
+    if (prot & PROT_EXEC) == 0 {
+        page_flags |= PageTableFlags::NO_EXECUTE;
+    }
+
+    // Check if mapping /dev/fb0 or a memfd_create inode
     if fd >= 0 {
         let cur_pid = current_pid();
         let proc_table = super::process::PROCESS_TABLE.lock();
@@ -210,26 +346,43 @@ pub fn sys_mmap(addr: u64, len: usize, prot: u64, _flags: u64, fd: i32) -> u64 {
                     if let Some((_info, vaddr)) = crate::graphics::fb_map_for_user(cur_pid.0) {
                         return vaddr;
                     }
+                    return u64::MAX;
+                }
+                if let Some(memfd_ref) = handle.inode.as_any().and_then(|a| a.downcast_ref::<crate::fs::memfd::MemfdInode>()) {
+                    let frames = match memfd_ref.get_frames_for_mmap(offset, num_pages) {
+                        Ok(f) => f,
+                        Err(_) => return u64::MAX,
+                    };
+                    // Pin MemfdInode in Process so frames remain valid even if fd is closed before munmap
+                    proc.mapped_memfds.lock().push(handle.inode.clone());
+                    drop(proc_table);
+
+                    let start_vaddr = if addr == 0 {
+                        let size = (num_pages as u64) * PAGE_SIZE_4K;
+                        NEXT_USER_MMAP_VADDR.fetch_add(size, Ordering::SeqCst)
+                    } else {
+                        addr & !0xFFF
+                    };
+                    let shared_flags = page_flags | PageTableFlags::SHARED;
+                    for (i, frame) in frames.into_iter().enumerate() {
+                        let vaddr = VirtAddr::new(start_vaddr + (i as u64) * PAGE_SIZE_4K);
+                        let page = Page::containing_address(vaddr);
+                        if crate::memory::paging::map_page(page, frame, shared_flags).is_err() {
+                            return u64::MAX;
+                        }
+                    }
+                    return start_vaddr;
                 }
             }
         }
     }
 
-    let num_pages = (len + (PAGE_SIZE_4K as usize) - 1) / (PAGE_SIZE_4K as usize);
     let start_vaddr = if addr == 0 {
         let size = (num_pages as u64) * PAGE_SIZE_4K;
         NEXT_USER_MMAP_VADDR.fetch_add(size, Ordering::SeqCst)
     } else {
         addr & !0xFFF
     };
-
-    let mut page_flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
-    if (prot & PROT_WRITE) != 0 {
-        page_flags |= PageTableFlags::WRITABLE;
-    }
-    if (prot & PROT_EXEC) == 0 {
-        page_flags |= PageTableFlags::NO_EXECUTE;
-    }
 
     for i in 0..num_pages {
         let vaddr = VirtAddr::new(start_vaddr + (i as u64) * PAGE_SIZE_4K);
@@ -370,7 +523,7 @@ fn syscall_dispatcher_inner(
     a3: u64,
     a4: u64,
     a5: u64,
-    _a6: u64,
+    a6: u64,
 ) -> u64 {
     match num {
         // Linux uname (63)
@@ -1034,7 +1187,8 @@ fn syscall_dispatcher_inner(
             let prot = a3;
             let flags = a4;
             let fd = a5 as i32;
-            sys_mmap(addr, len, prot, flags, fd)
+            let offset = a6 as usize;
+            sys_mmap(addr, len, prot, flags, fd, offset)
         }
         SYS_MUNMAP => {
             let addr = a1;
@@ -1164,6 +1318,26 @@ fn syscall_dispatcher_inner(
                 2 => 0, // F_SETFD
                 3 => 2, // F_GETFL (O_RDWR)
                 4 => 0, // F_SETFL
+                1033 | 1034 => { // F_ADD_SEALS (1033), F_GET_SEALS (1034)
+                    let cur_pid = current_pid();
+                    let proc_table = super::process::PROCESS_TABLE.lock();
+                    let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                    if let Some(proc) = proc {
+                        if let Ok(handle) = proc.fd_table.get(fd) {
+                            if let Some(memfd) = handle.inode.as_any().and_then(|a| a.downcast_ref::<crate::fs::memfd::MemfdInode>()) {
+                                if cmd == 1033 {
+                                    return match memfd.add_seals(arg) {
+                                        Ok(_) => 0,
+                                        Err(_) => (-1i64) as u64, // -EPERM
+                                    };
+                                } else {
+                                    return memfd.get_seals() as u64;
+                                }
+                            }
+                        }
+                    }
+                    (-22i64) as u64 // -EINVAL
+                }
                 _ => arg as u64,
             }
         }
@@ -1229,11 +1403,16 @@ fn syscall_dispatcher_inner(
             0
         }
         SYS_SOCKETPAIR => {
+            let sock_type = a2 as i32;
             let sv_ptr = a4 as *mut i32; // In Linux AMD64, 4th arg is sv[2] pointer
             if sv_ptr.is_null() || crate::security::validate_user_buffer(sv_ptr as *const u8, 8).is_err() {
                 return (-14i64) as u64; // -EFAULT
             }
             let (sock_a, sock_b) = crate::ipc::socketpair();
+            let node_a = crate::ipc::unix_socket::UnixSocketNode::new_connected(sock_a, None);
+            let node_b = crate::ipc::unix_socket::UnixSocketNode::new_connected(sock_b, None);
+            let mut flags = crate::fs::vfs::OpenFlags::READ_WRITE;
+            flags.nonblock = (sock_type & 0o4000) != 0;
             let cur_pid = current_pid();
             let mut proc_table = super::process::PROCESS_TABLE.lock();
             let proc = if proc_table.get_mut(cur_pid).is_some() {
@@ -1243,12 +1422,12 @@ fn syscall_dispatcher_inner(
             };
             if let Some(proc) = proc {
                 let desc_a = alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new(
-                    alloc::sync::Arc::new(sock_a),
-                    crate::fs::vfs::OpenFlags::READ_WRITE,
+                    alloc::sync::Arc::new(node_a),
+                    flags,
                 ));
                 let desc_b = alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new(
-                    alloc::sync::Arc::new(sock_b),
-                    crate::fs::vfs::OpenFlags::READ_WRITE,
+                    alloc::sync::Arc::new(node_b),
+                    flags,
                 ));
                 let fd_a = match proc.fd_table.alloc_fd(desc_a) {
                     Ok(f) => f,
@@ -1447,14 +1626,32 @@ fn syscall_dispatcher_inner(
                 _ => u64::MAX,
             }
         }
-        // SYS_POLL (7): Multiplexed I/O event polling across an array of file descriptors.
+        // SYS_POLL (7) / SYS_PPOLL (271): Multiplexed I/O event polling across an array of file descriptors.
         // a1 = struct pollfd *fds
         // a2 = nfds_t nfds
-        // a3 = int timeout_ms
-        SYS_POLL => {
+        // a3 = int timeout_ms (SYS_POLL) or const struct timespec *tmo_p (SYS_PPOLL)
+        SYS_POLL | SYS_PPOLL => {
             let fds_ptr = a1 as *mut crate::task::event::PollFd;
             let nfds = a2 as usize;
-            let timeout_ms = a3 as i32;
+            let timeout_ms: i32 = if num == SYS_PPOLL {
+                let ts_ptr = a3 as *const i64;
+                if ts_ptr.is_null() {
+                    -1
+                } else {
+                    if crate::security::validate_user_buffer(ts_ptr as *const u8, 16).is_err() {
+                        return (-14i64) as u64;
+                    }
+                    let tv_sec = unsafe { *ts_ptr };
+                    let tv_nsec = unsafe { *ts_ptr.add(1) };
+                    if tv_sec < 0 || tv_nsec < 0 {
+                        return (-22i64) as u64;
+                    }
+                    let ms = tv_sec.saturating_mul(1000).saturating_add(tv_nsec / 1_000_000);
+                    ms.min(i32::MAX as i64) as i32
+                }
+            } else {
+                a3 as i32
+            };
 
             if fds_ptr.is_null() && nfds > 0 {
                 return (-14i64) as u64;
@@ -1766,7 +1963,7 @@ fn syscall_dispatcher_inner(
         // a2 = struct epoll_event *events
         // a3 = int maxevents
         // a4 = int timeout
-        SYS_EPOLL_WAIT => {
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
             let epfd = a1 as i32;
             let events_ptr = a2 as *mut crate::task::event::EpollEvent;
             let maxevents = a3 as i32;
@@ -2464,6 +2661,520 @@ fn syscall_dispatcher_inner(
                 }
             }
             (-2i64) as u64
+        }
+        SYS_SOCKET => {
+            let domain = a1 as i32;
+            let sock_type = a2 as i32;
+            if domain != 1 {
+                return (-97i64) as u64; // -EAFNOSUPPORT
+            }
+            let mut flags = crate::fs::vfs::OpenFlags::READ_WRITE;
+            flags.nonblock = (sock_type & 0o4000) != 0;
+            let node = alloc::sync::Arc::new(crate::ipc::unix_socket::UnixSocketNode::new_unbound());
+            let desc = alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new(node, flags));
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            match proc {
+                Some(p) => match p.fd_table.alloc_fd(desc) {
+                    Ok(fd) => fd as u64,
+                    Err(_) => (-24i64) as u64, // -EMFILE
+                },
+                None => (-9i64) as u64,
+            }
+        }
+        SYS_BIND => {
+            let fd = a1 as i32;
+            let addr_ptr = a2 as *const u8;
+            let addrlen = a3 as usize;
+            let path = match parse_sockaddr_un(addr_ptr, addrlen) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            let Some(proc) = proc else { return (-9i64) as u64; };
+            let Ok(handle) = proc.fd_table.get(fd) else { return (-9i64) as u64; };
+            let Some(sock) = handle.inode.as_any().and_then(|a| a.downcast_ref::<crate::ipc::unix_socket::UnixSocketNode>()) else {
+                return (-88i64) as u64; // -ENOTSOCK
+            };
+            match sock.bind(path) {
+                Ok(()) => 0,
+                Err(_) => (-22i64) as u64,
+            }
+        }
+        SYS_LISTEN => {
+            let fd = a1 as i32;
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            let Some(proc) = proc else { return (-9i64) as u64; };
+            let Ok(handle) = proc.fd_table.get(fd) else { return (-9i64) as u64; };
+            let Some(sock) = handle.inode.as_any().and_then(|a| a.downcast_ref::<crate::ipc::unix_socket::UnixSocketNode>()) else {
+                return (-88i64) as u64;
+            };
+            match sock.listen() {
+                Ok(()) => 0,
+                Err(_) => (-22i64) as u64,
+            }
+        }
+        SYS_ACCEPT | SYS_ACCEPT4 => {
+            let fd = a1 as i32;
+            let addr_ptr = a2 as *mut u8;
+            let addrlen_ptr = a3 as *mut u32;
+            let accept_flags = if num == SYS_ACCEPT4 { a4 as i32 } else { 0 };
+            let cur_pid = current_pid();
+            loop {
+                let (nonblock, accepted) = {
+                    let proc_table = super::process::PROCESS_TABLE.lock();
+                    let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                    let Some(proc) = proc else { return (-9i64) as u64; };
+                    let Ok(handle) = proc.fd_table.get(fd) else { return (-9i64) as u64; };
+                    let Some(sock) = handle.inode.as_any().and_then(|a| a.downcast_ref::<crate::ipc::unix_socket::UnixSocketNode>()) else {
+                        return (-88i64) as u64;
+                    };
+                    match sock.accept() {
+                        Ok(Some((client_node, peer_path))) => {
+                            let mut new_flags = crate::fs::vfs::OpenFlags::READ_WRITE;
+                            new_flags.nonblock = (accept_flags & 0o4000) != 0;
+                            let desc = alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new(client_node, new_flags));
+                            match proc.fd_table.alloc_fd(desc) {
+                                Ok(new_fd) => (false, Some((new_fd, peer_path))),
+                                Err(_) => return (-24i64) as u64,
+                            }
+                        }
+                        Ok(None) => (handle.flags.nonblock, None),
+                        Err(_) => return (-22i64) as u64,
+                    }
+                };
+                if let Some((new_fd, peer_path)) = accepted {
+                    if !addr_ptr.is_null() && !addrlen_ptr.is_null() {
+                        let _ = write_sockaddr_un(addr_ptr, addrlen_ptr, &peer_path);
+                    }
+                    return new_fd as u64;
+                }
+                if nonblock {
+                    return (-11i64) as u64; // -EAGAIN
+                }
+                super::yield_now();
+            }
+        }
+        SYS_CONNECT => {
+            let fd = a1 as i32;
+            let addr_ptr = a2 as *const u8;
+            let addrlen = a3 as usize;
+            let path = match parse_sockaddr_un(addr_ptr, addrlen) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            let Some(proc) = proc else { return (-9i64) as u64; };
+            let Ok(handle) = proc.fd_table.get(fd) else { return (-9i64) as u64; };
+            let Some(sock) = handle.inode.as_any().and_then(|a| a.downcast_ref::<crate::ipc::unix_socket::UnixSocketNode>()) else {
+                return (-88i64) as u64;
+            };
+            match sock.connect(&path) {
+                Ok(()) => 0,
+                Err(crate::fs::vfs::FsError::NotFound) => (-111i64) as u64, // -ECONNREFUSED
+                Err(_) => (-22i64) as u64,
+            }
+        }
+        SYS_GETSOCKNAME | SYS_GETPEERNAME => {
+            let fd = a1 as i32;
+            let addr_ptr = a2 as *mut u8;
+            let addrlen_ptr = a3 as *mut u32;
+            if addr_ptr.is_null() || addrlen_ptr.is_null() {
+                return (-14i64) as u64;
+            }
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            let Some(proc) = proc else { return (-9i64) as u64; };
+            let Ok(handle) = proc.fd_table.get(fd) else { return (-9i64) as u64; };
+            let Some(sock) = handle.inode.as_any().and_then(|a| a.downcast_ref::<crate::ipc::unix_socket::UnixSocketNode>()) else {
+                return (-88i64) as u64;
+            };
+            let path = if num == SYS_GETSOCKNAME {
+                sock.local_path().unwrap_or_default()
+            } else {
+                sock.peer_path().unwrap_or_default()
+            };
+            match write_sockaddr_un(addr_ptr, addrlen_ptr, &path) {
+                Ok(()) => 0,
+                Err(e) => e,
+            }
+        }
+        SYS_SETSOCKOPT => 0,
+        SYS_GETSOCKOPT => {
+            let optname = a3 as i32;
+            let optval = a4 as *mut u8;
+            let optlen = a5 as *mut u32;
+            if !optval.is_null() && !optlen.is_null()
+                && crate::security::validate_user_buffer(optlen as *const u8, 4).is_ok()
+            {
+                let avail = unsafe { *optlen } as usize;
+                if crate::security::validate_user_buffer(optval, avail).is_ok() {
+                    if optname == 17 && avail >= 12 {
+                        // SO_PEERCRED: struct ucred { pid_t pid; uid_t uid; gid_t gid; }
+                        let pid = current_pid().as_u64() as i32;
+                        unsafe {
+                            let ucred = optval as *mut i32;
+                            *ucred = pid;
+                            *ucred.add(1) = 0;
+                            *ucred.add(2) = 0;
+                            *optlen = 12;
+                        }
+                    } else if avail >= 4 {
+                        unsafe {
+                            *(optval as *mut i32) = 0;
+                            *optlen = 4;
+                        }
+                    }
+                }
+            }
+            0
+        }
+        SYS_SENDTO => {
+            let fd = a1 as i32;
+            let buf_ptr = a2 as *const u8;
+            let len = a3 as usize;
+            let flags = a4 as i32;
+            if buf_ptr.is_null() || crate::security::validate_user_buffer(buf_ptr, len).is_err() {
+                return (-14i64) as u64;
+            }
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            let Some(proc) = proc else { return (-9i64) as u64; };
+            let Ok(handle) = proc.fd_table.get(fd) else { return (-9i64) as u64; };
+            let slice = unsafe { core::slice::from_raw_parts(buf_ptr, len) };
+            match handle.inode.write_at(0, slice) {
+                Ok(n) => n as u64,
+                Err(crate::fs::vfs::FsError::WouldBlock) if (flags & 0x40) != 0 || handle.flags.nonblock => (-11i64) as u64,
+                Err(e) => fs_err_to_errno(e) as u64,
+            }
+        }
+        SYS_RECVFROM => {
+            let fd = a1 as i32;
+            let buf_ptr = a2 as *mut u8;
+            let len = a3 as usize;
+            let flags = a4 as i32;
+            if buf_ptr.is_null() || crate::security::validate_user_buffer(buf_ptr, len).is_err() {
+                return (-14i64) as u64;
+            }
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            let Some(proc) = proc else { return (-9i64) as u64; };
+            let Ok(handle) = proc.fd_table.get(fd) else { return (-9i64) as u64; };
+            let slice = unsafe { core::slice::from_raw_parts_mut(buf_ptr, len) };
+            match handle.inode.read_at(0, slice) {
+                Ok(n) => n as u64,
+                Err(crate::fs::vfs::FsError::WouldBlock) if (flags & 0x40) != 0 || handle.flags.nonblock => (-11i64) as u64,
+                Err(e) => fs_err_to_errno(e) as u64,
+            }
+        }
+        SYS_SENDMSG => {
+            let fd = a1 as i32;
+            let msg_ptr = a2 as *const UserMsgHdr;
+            let flags = a3 as i32;
+            if msg_ptr.is_null() || crate::security::validate_user_buffer(msg_ptr as *const u8, core::mem::size_of::<UserMsgHdr>()).is_err() {
+                return (-14i64) as u64;
+            }
+            let msg = unsafe { *msg_ptr };
+            let mut data = alloc::vec::Vec::new();
+            if msg.msg_iovlen > 0 && msg.msg_iov != 0 {
+                let iovcnt = (msg.msg_iovlen as usize).min(64);
+                let iov_ptr = msg.msg_iov as *const crate::task::event::IoVec;
+                if crate::security::validate_user_buffer(iov_ptr as *const u8, iovcnt * core::mem::size_of::<crate::task::event::IoVec>()).is_err() {
+                    return (-14i64) as u64;
+                }
+                let iovs = unsafe { core::slice::from_raw_parts(iov_ptr, iovcnt) };
+                for iov in iovs {
+                    if iov.iov_len > 0 && iov.iov_base != 0 {
+                        if crate::security::validate_user_buffer(iov.iov_base as *const u8, iov.iov_len).is_err() {
+                            return (-14i64) as u64;
+                        }
+                        let s = unsafe { core::slice::from_raw_parts(iov.iov_base as *const u8, iov.iov_len) };
+                        data.extend_from_slice(s);
+                    }
+                }
+            }
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            let Some(proc) = proc else { return (-9i64) as u64; };
+            let Ok(handle) = proc.fd_table.get(fd) else { return (-9i64) as u64; };
+            let mut fds_to_send = alloc::vec::Vec::new();
+            if msg.msg_control != 0 && msg.msg_controllen >= core::mem::size_of::<UserCmsgHdr>() as u64 {
+                let clen = msg.msg_controllen as usize;
+                let cptr = msg.msg_control as *const u8;
+                if crate::security::validate_user_buffer(cptr, clen).is_err() {
+                    return (-14i64) as u64;
+                }
+                let mut off = 0usize;
+                let hdr_sz = core::mem::size_of::<UserCmsgHdr>();
+                while off + hdr_sz <= clen {
+                    let chdr = unsafe { *(cptr.add(off) as *const UserCmsgHdr) };
+                    let cmsg_len = chdr.cmsg_len as usize;
+                    if cmsg_len < hdr_sz || off + cmsg_len > clen {
+                        break;
+                    }
+                    if chdr.cmsg_level == 1 && chdr.cmsg_type == 1 {
+                        // SOL_SOCKET, SCM_RIGHTS
+                        let payload_len = cmsg_len - hdr_sz;
+                        let n_fds = payload_len / 4;
+                        let fd_ptr = unsafe { cptr.add(off + hdr_sz) as *const i32 };
+                        for i in 0..n_fds {
+                            let sfd = unsafe { *fd_ptr.add(i) };
+                            if let Ok(h) = proc.fd_table.get(sfd) {
+                                fds_to_send.push(h);
+                            } else {
+                                return (-9i64) as u64;
+                            }
+                        }
+                    }
+                    off += (cmsg_len + 7) & !7;
+                }
+            }
+            if let Some(sock) = handle.inode.as_any().and_then(|a| a.downcast_ref::<crate::ipc::unix_socket::UnixSocketNode>()) {
+                match sock.send_msg(&data, &fds_to_send) {
+                    Ok(n) => n as u64,
+                    Err(crate::fs::vfs::FsError::WouldBlock) if (flags & 0x40) != 0 || handle.flags.nonblock => (-11i64) as u64,
+                    Err(e) => fs_err_to_errno(e) as u64,
+                }
+            } else {
+                match handle.inode.write_at(0, &data) {
+                    Ok(n) => n as u64,
+                    Err(e) => fs_err_to_errno(e) as u64,
+                }
+            }
+        }
+        SYS_RECVMSG => {
+            let fd = a1 as i32;
+            let msg_ptr = a2 as *mut UserMsgHdr;
+            let flags = a3 as i32;
+            if msg_ptr.is_null() || crate::security::validate_user_buffer(msg_ptr as *const u8, core::mem::size_of::<UserMsgHdr>()).is_err() {
+                return (-14i64) as u64;
+            }
+            let mut msg = unsafe { *msg_ptr };
+            let iovcnt = (msg.msg_iovlen as usize).min(64);
+            let mut total_cap = 0usize;
+            if iovcnt > 0 && msg.msg_iov != 0 {
+                let iov_ptr = msg.msg_iov as *const crate::task::event::IoVec;
+                if crate::security::validate_user_buffer(iov_ptr as *const u8, iovcnt * core::mem::size_of::<crate::task::event::IoVec>()).is_err() {
+                    return (-14i64) as u64;
+                }
+                let iovs = unsafe { core::slice::from_raw_parts(iov_ptr, iovcnt) };
+                for iov in iovs {
+                    if iov.iov_len > 0 && iov.iov_base != 0 {
+                        if crate::security::validate_user_buffer(iov.iov_base as *const u8, iov.iov_len).is_err() {
+                            return (-14i64) as u64;
+                        }
+                        total_cap = total_cap.saturating_add(iov.iov_len);
+                    }
+                }
+            }
+            let hdr_sz = core::mem::size_of::<UserCmsgHdr>();
+            let max_fds = if msg.msg_control != 0 && msg.msg_controllen as usize > hdr_sz {
+                ((msg.msg_controllen as usize) - hdr_sz) / 4
+            } else {
+                0
+            };
+            let mut tmp_buf = alloc::vec![0u8; total_cap.min(65536)];
+            let cur_pid = current_pid();
+            let (n_read, recvd_fds) = loop {
+                let res = {
+                    let proc_table = super::process::PROCESS_TABLE.lock();
+                    let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                    let Some(proc) = proc else { return (-9i64) as u64; };
+                    let Ok(handle) = proc.fd_table.get(fd) else { return (-9i64) as u64; };
+                    let is_nonblock = (flags & 0x40) != 0 || handle.flags.nonblock;
+                    if let Some(sock) = handle.inode.as_any().and_then(|a| a.downcast_ref::<crate::ipc::unix_socket::UnixSocketNode>()) {
+                        match sock.recv_msg(&mut tmp_buf, max_fds) {
+                            Ok((n, fds)) => Ok((n, fds)),
+                            Err(crate::fs::vfs::FsError::WouldBlock) => {
+                                if is_nonblock {
+                                    return (-11i64) as u64;
+                                }
+                                Err(())
+                            }
+                            Err(e) => return fs_err_to_errno(e) as u64,
+                        }
+                    } else {
+                        match handle.inode.read_at(0, &mut tmp_buf) {
+                            Ok(n) => Ok((n, alloc::vec::Vec::new())),
+                            Err(crate::fs::vfs::FsError::WouldBlock) if is_nonblock => return (-11i64) as u64,
+                            Err(crate::fs::vfs::FsError::WouldBlock) => Err(()),
+                            Err(e) => return fs_err_to_errno(e) as u64,
+                        }
+                    }
+                };
+                match res {
+                    Ok(pair) => break pair,
+                    Err(()) => super::yield_now(),
+                }
+            };
+            // Scatter bytes into iovecs
+            if iovcnt > 0 && msg.msg_iov != 0 && n_read > 0 {
+                let iovs = unsafe { core::slice::from_raw_parts(msg.msg_iov as *const crate::task::event::IoVec, iovcnt) };
+                let mut off = 0usize;
+                for iov in iovs {
+                    if off >= n_read {
+                        break;
+                    }
+                    if iov.iov_len > 0 && iov.iov_base != 0 {
+                        let chunk = iov.iov_len.min(n_read - off);
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(tmp_buf.as_ptr().add(off), iov.iov_base as *mut u8, chunk);
+                        }
+                        off += chunk;
+                    }
+                }
+            }
+            // Install received FDs into receiver's fd_table and write SCM_RIGHTS cmsg
+            if !recvd_fds.is_empty() && msg.msg_control != 0 && msg.msg_controllen as usize >= hdr_sz + 4 {
+                let cptr = msg.msg_control as *mut u8;
+                if crate::security::validate_user_buffer(cptr, msg.msg_controllen as usize).is_ok() {
+                    let proc_table = super::process::PROCESS_TABLE.lock();
+                    let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+                    if let Some(proc) = proc {
+                        let mut installed = alloc::vec::Vec::new();
+                        for fdesc in recvd_fds {
+                            if let Ok(new_fd) = proc.fd_table.alloc_fd(fdesc) {
+                                installed.push(new_fd);
+                            }
+                        }
+                        if !installed.is_empty() {
+                            let cmsg_len = hdr_sz + installed.len() * 4;
+                            unsafe {
+                                let chdr = cptr as *mut UserCmsgHdr;
+                                (*chdr).cmsg_len = cmsg_len as u64;
+                                (*chdr).cmsg_level = 1; // SOL_SOCKET
+                                (*chdr).cmsg_type = 1;  // SCM_RIGHTS
+                                let fd_out = cptr.add(hdr_sz) as *mut i32;
+                                for (i, new_fd) in installed.iter().enumerate() {
+                                    *fd_out.add(i) = *new_fd;
+                                }
+                            }
+                            msg.msg_controllen = ((cmsg_len + 7) & !7) as u64;
+                        } else {
+                            msg.msg_controllen = 0;
+                        }
+                    }
+                }
+            } else {
+                msg.msg_controllen = 0;
+            }
+            msg.msg_flags = 0;
+            unsafe { *msg_ptr = msg; }
+            n_read as u64
+        }
+        SYS_SHUTDOWN => 0,
+        SYS_MEMFD_CREATE => {
+            let name_ptr = a1 as *const u8;
+            let flags = a2 as u32;
+            let name = if name_ptr.is_null() {
+                alloc::string::String::from("memfd")
+            } else {
+                crate::security::copy_str_from_user(name_ptr, 240).unwrap_or_else(|_| alloc::string::String::from("memfd"))
+            };
+            let _ = flags;
+            let inode = alloc::sync::Arc::new(crate::fs::memfd::MemfdInode::new(name));
+            let desc = alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new(
+                inode,
+                crate::fs::vfs::OpenFlags::READ_WRITE,
+            ));
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            match proc {
+                Some(p) => match p.fd_table.alloc_fd(desc) {
+                    Ok(fd) => fd as u64,
+                    Err(_) => (-24i64) as u64,
+                },
+                None => (-9i64) as u64,
+            }
+        }
+        SYS_FTRUNCATE => {
+            let fd = a1 as i32;
+            let length = a2 as usize;
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            let Some(proc) = proc else { return (-9i64) as u64; };
+            let Ok(handle) = proc.fd_table.get(fd) else { return (-9i64) as u64; };
+            if let Some(memfd) = handle.inode.as_any().and_then(|a| a.downcast_ref::<crate::fs::memfd::MemfdInode>()) {
+                match memfd.truncate(length) {
+                    Ok(()) => 0,
+                    Err(e) => fs_err_to_errno(e) as u64,
+                }
+            } else {
+                0
+            }
+        }
+        SYS_CLOCK_GETRES => {
+            let ts_ptr = a2 as *mut u64;
+            if !ts_ptr.is_null() {
+                if crate::security::validate_user_buffer(ts_ptr as *const u8, 16).is_err() {
+                    return (-14i64) as u64;
+                }
+                unsafe {
+                    *ts_ptr = 0;
+                    *ts_ptr.add(1) = 1_000_000;
+                }
+            }
+            0
+        }
+        SYS_GETRANDOM => {
+            let buf_ptr = a1 as *mut u8;
+            let buflen = a2 as usize;
+            if buf_ptr.is_null() || crate::security::validate_user_buffer(buf_ptr, buflen).is_err() {
+                return (-14i64) as u64;
+            }
+            let mut state = crate::perf::tsc::read_tsc() ^ 0x9E37_79B9_7F4A_7C15;
+            let out = unsafe { core::slice::from_raw_parts_mut(buf_ptr, buflen) };
+            for b in out.iter_mut() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                *b = (state & 0xFF) as u8;
+            }
+            buflen as u64
+        }
+        SYS_SIGNALFD | SYS_SIGNALFD4 => {
+            let fd = a1 as i32;
+            let flags = if num == SYS_SIGNALFD4 { a3 as i32 } else { 0 };
+            if fd >= 0 {
+                return fd as u64;
+            }
+            let efd = alloc::sync::Arc::new(crate::task::event::EventFd::new(0, 0));
+            let mut open_flags = crate::fs::vfs::OpenFlags::READ_ONLY;
+            open_flags.nonblock = (flags & 0o4000) != 0;
+            let desc = alloc::sync::Arc::new(crate::fs::fd::FileDescriptor::new(efd, open_flags));
+            let cur_pid = current_pid();
+            let proc_table = super::process::PROCESS_TABLE.lock();
+            let proc = proc_table.get(cur_pid).or_else(|| proc_table.get(super::process::ProcessId::INIT));
+            match proc {
+                Some(p) => match p.fd_table.alloc_fd(desc) {
+                    Ok(new_fd) => new_fd as u64,
+                    Err(_) => (-24i64) as u64,
+                },
+                None => (-9i64) as u64,
+            }
+        }
+        73 => 0, // SYS_FLOCK
+        200 | 234 => { // SYS_TKILL / SYS_TGKILL
+            let sig = if num == 200 { a2 as i32 } else { a3 as i32 };
+            if sig == 6 || sig == 9 || sig == 15 {
+                let pid = current_pid();
+                super::process::exit_process(pid, 128 + sig);
+                super::exit();
+            }
+            0
         }
         unknown => {
             println!("[SYSCALL] Unknown syscall number: {}", unknown);

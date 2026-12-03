@@ -1,0 +1,22 @@
+prefix=/home/deepak/OPENSOURCE/NullOS/ports/sysroot-musl
+includedir=${prefix}/include
+libdir=${prefix}/lib
+
+have_drm_backend=false
+have_x11_backend=false
+have_libinput_backend=false
+have_xwayland=false
+have_gles2_renderer=false
+have_vulkan_renderer=false
+have_gbm_allocator=false
+have_udmabuf_allocator=false
+have_session=false
+have_icc_profile=false
+
+Name: wlroots-0.21
+Description: Wayland compositor library
+URL: https://gitlab.freedesktop.org/wlroots/wlroots
+Version: 0.21.0-dev
+Requires: wayland-server >= 1.24.0, libdrm >= 2.4.134, xkbcommon >= 1.8.0, pixman-1 >= 0.46.0, wayland-client >= 1.24.0
+Libs: -L${libdir} -lwlroots-0.21 -lm -lrt
+Cflags: -I${includedir}/wlroots-0.21
