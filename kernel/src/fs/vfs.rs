@@ -51,6 +51,8 @@ pub enum FsError {
     BadFileDescriptor,
     /// Non-blocking operation would block awaiting resources (`EAGAIN` / `EWOULDBLOCK`).
     WouldBlock,
+    /// Too many levels of symbolic links (`ELOOP`).
+    TooManySymlinks,
 }
 
 /// Standard poll event flags conforming to POSIX `poll(2)` and `epoll(7)`.
@@ -83,9 +85,8 @@ pub enum FileType {
     Fifo,
     /// Network or UNIX domain communication socket.
     Socket,
-    // TODO(vfs): Add `Symlink` variant to support POSIX symbolic links.
-    // Traversal must implement `follow_symlinks` with a recursion limit (e.g. `MAX_SYMLINK_DEPTH = 32`)
-    // to prevent infinite loops from circular links (`ELOOP`).
+    /// POSIX symbolic link pointing to a target path string.
+    Symlink,
 }
 
 // TODO(vfs): Implement POSIX Discretionary Access Control (DAC):
@@ -269,6 +270,11 @@ pub trait Inode: Send + Sync {
         Err(FsError::Unsupported)
     }
 
+    /// Reads the target path of a symbolic link inode.
+    fn readlink(&self) -> Result<String, FsError> {
+        Err(FsError::InvalidInput)
+    }
+
     /// Provides dynamic type inspection and downcasting for specialized inode types.
     fn as_any(&self) -> Option<&dyn core::any::Any> {
         None
@@ -307,14 +313,28 @@ impl Vfs {
         Ok(())
     }
 
-    /// Resolves an absolute path string into the target [`Inode`].
-    ///
-    /// # Resolution Algorithm
-    /// 1. Normalizes the input path via [`clean_path`].
-    /// 2. Scans the mount table for the longest prefix match.
-    /// 3. Computes the path relative to the matched mountpoint.
-    /// 4. Iteratively resolves each directory path segment using [`Inode::lookup`].
+    /// Resolves an absolute path string into the target [`Inode`], following symbolic links.
     pub fn resolve_path(&self, path: &str) -> Result<Arc<dyn Inode>, FsError> {
+        self.resolve_path_inner(path, true, 0)
+    }
+
+    /// Resolves an absolute path string into the target [`Inode`] without following
+    /// a symbolic link at the final path component (`lstat` / `readlink` semantics).
+    pub fn resolve_path_nofollow(&self, path: &str) -> Result<Arc<dyn Inode>, FsError> {
+        self.resolve_path_inner(path, false, 0)
+    }
+
+    fn resolve_path_inner(
+        &self,
+        path: &str,
+        follow_final: bool,
+        depth: usize,
+    ) -> Result<Arc<dyn Inode>, FsError> {
+        const MAX_SYMLINK_DEPTH: usize = 32;
+        if depth > MAX_SYMLINK_DEPTH {
+            return Err(FsError::TooManySymlinks);
+        }
+
         let clean = clean_path(path);
         let mounts = self.mounts.lock();
 
@@ -350,16 +370,50 @@ impl Vfs {
             return Ok(fs.root());
         }
 
-        // 3. Step through path segments
+        // 3. Step through path segments, resolving symlinks
+        let segments: Vec<&str> = rel_path
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
         let mut current_node = fs.root();
-        for segment in rel_path.split('/') {
-            if segment.is_empty() || segment == "." {
-                continue;
-            }
+        let mut traversed: Vec<&str> = Vec::new();
+
+        for (idx, &segment) in segments.iter().enumerate() {
             if current_node.stat().file_type != FileType::Directory {
                 return Err(FsError::NotADirectory);
             }
-            current_node = current_node.lookup(segment)?;
+            let next = current_node.lookup(segment)?;
+            let is_last = idx + 1 == segments.len();
+
+            if next.stat().file_type == FileType::Symlink && (!is_last || follow_final) {
+                let target = next.readlink()?;
+                let mut new_path = if target.starts_with('/') {
+                    target
+                } else {
+                    let mut base = if mount_point == "/" {
+                        String::new()
+                    } else {
+                        mount_point.clone()
+                    };
+                    for t in &traversed {
+                        base.push('/');
+                        base.push_str(t);
+                    }
+                    base.push('/');
+                    base.push_str(&target);
+                    base
+                };
+                if !is_last {
+                    for rem in &segments[idx + 1..] {
+                        new_path.push('/');
+                        new_path.push_str(rem);
+                    }
+                }
+                return self.resolve_path_inner(&new_path, follow_final, depth + 1);
+            }
+
+            current_node = next;
+            traversed.push(segment);
         }
 
         Ok(current_node)

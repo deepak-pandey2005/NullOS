@@ -59,6 +59,8 @@ pub enum TarType {
 pub struct TarEntry<'a> {
     /// Extracted file or directory path name.
     pub name: &'a str,
+    /// Symbolic or hard link target name (USTAR bytes 157..257).
+    pub linkname: &'a str,
     /// File size in bytes.
     pub size: usize,
     /// POSIX file permission mode.
@@ -146,6 +148,11 @@ impl<'a> Iterator for TarArchive<'a> {
                 other => TarType::Unknown(other),
             };
 
+            // Extract linkname (bytes 157..257)
+            let raw_linkname = &header[157..257];
+            let linkname_len = raw_linkname.iter().position(|&b| b == 0).unwrap_or(100);
+            let linkname = str::from_utf8(&raw_linkname[..linkname_len]).unwrap_or("");
+
             // The data content starts immediately after the 512-byte header
             let data_start = self.offset + 512;
             let data_end = data_start + size;
@@ -164,6 +171,7 @@ impl<'a> Iterator for TarArchive<'a> {
             if !name.is_empty() {
                 return Some(TarEntry {
                     name,
+                    linkname,
                     size,
                     mode,
                     entry_type,

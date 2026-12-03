@@ -106,6 +106,58 @@ impl Inode for RamFile {
     }
 }
 
+/// An in-memory symbolic link node storing its target path string.
+pub struct RamSymlink {
+    inode_num: u64,
+    target: String,
+    mode: u32,
+}
+
+impl RamSymlink {
+    pub fn new(target: &str, mode: u32) -> Self {
+        Self {
+            inode_num: alloc_inode_num(),
+            target: target.to_string(),
+            mode,
+        }
+    }
+}
+
+impl Inode for RamSymlink {
+    fn stat(&self) -> FileStat {
+        FileStat {
+            inode_num: self.inode_num,
+            file_type: FileType::Symlink,
+            size: self.target.len(),
+            mode: self.mode,
+        }
+    }
+
+    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::InvalidInput)
+    }
+
+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::InvalidInput)
+    }
+
+    fn lookup(&self, _name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        Err(FsError::NotADirectory)
+    }
+
+    fn read_dir(&self) -> Result<Vec<DirEntry>, FsError> {
+        Err(FsError::NotADirectory)
+    }
+
+    fn create(&self, _name: &str, _file_type: FileType) -> Result<Arc<dyn Inode>, FsError> {
+        Err(FsError::NotADirectory)
+    }
+
+    fn readlink(&self) -> Result<String, FsError> {
+        Ok(self.target.clone())
+    }
+}
+
 /// An in-memory directory node storing child inodes in an associative map.
 pub struct RamDirectory {
     inode_num: u64,
@@ -1380,6 +1432,11 @@ impl RamFs {
                         let new_dir = Arc::new(RamDirectory::new(entry.mode));
                         current_dir.insert_dir(leaf_name, new_dir);
                     }
+                }
+                TarType::SymLink => {
+                    let symlink = Arc::new(RamSymlink::new(entry.linkname, 0o777));
+                    current_dir.insert_child(leaf_name, symlink);
+                    unpacked_entries += 1;
                 }
                 _ => {}
             }

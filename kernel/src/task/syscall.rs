@@ -301,6 +301,7 @@ fn fs_err_to_errno(e: crate::fs::vfs::FsError) -> i64 {
         crate::fs::vfs::FsError::Unsupported => -38,      // -ENOSYS
         crate::fs::vfs::FsError::BadFileDescriptor => -9, // -EBADF
         crate::fs::vfs::FsError::WouldBlock => -11,       // -EAGAIN
+        crate::fs::vfs::FsError::TooManySymlinks => -40,  // -ELOOP
     }
 }
 
@@ -344,6 +345,7 @@ fn linux_st_mode(st: &crate::fs::vfs::FileStat) -> u32 {
         crate::fs::vfs::FileType::BlockDevice => 0o060000,
         crate::fs::vfs::FileType::Fifo => 0o010000,
         crate::fs::vfs::FileType::Socket => 0o140000,
+        crate::fs::vfs::FileType::Symlink => 0o120000,
     };
     type_bits | (st.mode & 0o7777)
 }
@@ -617,6 +619,7 @@ fn syscall_dispatcher_inner(
                     crate::fs::vfs::FileType::Directory => 4,
                     crate::fs::vfs::FileType::File => 8,
                     crate::fs::vfs::FileType::CharDevice => 2,
+                    crate::fs::vfs::FileType::Symlink => 10,
                     _ => 0,
                 };
                 unsafe {
@@ -735,7 +738,13 @@ fn syscall_dispatcher_inner(
                 Ok(p) => p,
                 Err(e) => return e as u64,
             };
-            match crate::fs::vfs::VFS.resolve_path(&resolved) {
+            const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
+            let res = if (at_flags & AT_SYMLINK_NOFOLLOW) != 0 {
+                crate::fs::vfs::VFS.resolve_path_nofollow(&resolved)
+            } else {
+                crate::fs::vfs::VFS.resolve_path(&resolved)
+            };
+            match res {
                 Ok(inode) => {
                     let st = inode.stat();
                     unsafe { write_linux_stat(statbuf_ptr, &st); }
@@ -744,7 +753,7 @@ fn syscall_dispatcher_inner(
                 Err(e) => fs_err_to_errno(e) as u64,
             }
         }
-        // Linux lstat (6) -> treat lstat like stat (resolved with proc.cwd)
+        // Linux lstat (6) -> do not follow final symlink
         6 => {
             let path_ptr = a1 as *const u8;
             let statbuf_ptr = a2 as *mut u8;
@@ -759,7 +768,7 @@ fn syscall_dispatcher_inner(
                 Ok(p) => p,
                 Err(e) => return e as u64,
             };
-            match crate::fs::vfs::VFS.resolve_path(&resolved) {
+            match crate::fs::vfs::VFS.resolve_path_nofollow(&resolved) {
                 Ok(inode) => {
                     let st = inode.stat();
                     unsafe { write_linux_stat(statbuf_ptr, &st); }
@@ -2367,16 +2376,18 @@ fn syscall_dispatcher_inner(
                 Ok(p) => p,
                 Err(e) => return e as u64,
             };
-            if resolved == "/proc/self/exe" {
-                let target = b"/bin/sh";
-                let n = core::cmp::min(bufsiz, target.len());
-                unsafe {
-                    core::ptr::copy_nonoverlapping(target.as_ptr(), buf_ptr, n);
-                }
-                return n as u64;
-            }
-            match crate::fs::vfs::VFS.resolve_path(&resolved) {
-                Ok(_) => (-22i64) as u64, // -EINVAL (not a symbolic link)
+            match crate::fs::vfs::VFS.resolve_path_nofollow(&resolved) {
+                Ok(inode) => match inode.readlink() {
+                    Ok(target) => {
+                        let bytes = target.as_bytes();
+                        let n = core::cmp::min(bufsiz, bytes.len());
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf_ptr, n);
+                        }
+                        n as u64
+                    }
+                    Err(e) => fs_err_to_errno(e) as u64,
+                },
                 Err(e) => fs_err_to_errno(e) as u64,
             }
         }

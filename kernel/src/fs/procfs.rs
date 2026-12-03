@@ -61,7 +61,7 @@ impl Inode for ProcRootDir {
             "cpuinfo" => Ok(Arc::new(ProcVirtualFile::new(ProcFileKind::Cpuinfo, 4))),
             "self" => {
                 let pid = crate::task::syscall::current_pid();
-                Ok(Arc::new(ProcPidDir::new(pid)))
+                Ok(Arc::new(ProcSymlink::new(format!("{}", pid.0), 5)))
             }
             _ => {
                 let pid_num = name.parse::<u64>().map_err(|_| FsError::NotFound)?;
@@ -101,7 +101,7 @@ impl Inode for ProcRootDir {
         entries.push(DirEntry {
             name: "self".to_string(),
             inode_num: 5,
-            file_type: FileType::Directory,
+            file_type: FileType::Symlink,
         });
 
         let table = PROCESS_TABLE.lock();
@@ -180,10 +180,20 @@ impl Inode for ProcPidDir {
                 ProcFileKind::PidStatus(self.pid),
                 base + 3,
             ))),
-            "exe" => Ok(Arc::new(ProcVirtualFile::new(
-                ProcFileKind::PidExe(self.pid),
-                base + 4,
-            ))),
+            "exe" => {
+                let name = {
+                    let table = PROCESS_TABLE.lock();
+                    table.get(self.pid).map(|p| p.name.clone()).unwrap_or_default()
+                };
+                let target = if name.starts_with('/') {
+                    name
+                } else if name == "sh" || name == "init" {
+                    "/bin/sh".to_string()
+                } else {
+                    format!("/bin/{}", name)
+                };
+                Ok(Arc::new(ProcSymlink::new(target, base + 4)))
+            }
             _ => Err(FsError::NotFound),
         }
     }
@@ -209,7 +219,7 @@ impl Inode for ProcPidDir {
             DirEntry {
                 name: "exe".to_string(),
                 inode_num: base + 4,
-                file_type: FileType::File,
+                file_type: FileType::Symlink,
             },
         ])
     }
@@ -227,7 +237,52 @@ enum ProcFileKind {
     PidStat(ProcessId),
     PidCmdline(ProcessId),
     PidStatus(ProcessId),
-    PidExe(ProcessId),
+}
+
+struct ProcSymlink {
+    target: String,
+    inode_num: u64,
+}
+
+impl ProcSymlink {
+    fn new(target: String, inode_num: u64) -> Self {
+        Self { target, inode_num }
+    }
+}
+
+impl Inode for ProcSymlink {
+    fn stat(&self) -> FileStat {
+        FileStat {
+            inode_num: self.inode_num,
+            file_type: FileType::Symlink,
+            size: self.target.len(),
+            mode: 0o777,
+        }
+    }
+
+    fn read_at(&self, _offset: usize, _buf: &mut [u8]) -> Result<usize, FsError> {
+        Err(FsError::InvalidInput)
+    }
+
+    fn write_at(&self, _offset: usize, _buf: &[u8]) -> Result<usize, FsError> {
+        Err(FsError::PermissionDenied)
+    }
+
+    fn lookup(&self, _name: &str) -> Result<Arc<dyn Inode>, FsError> {
+        Err(FsError::NotADirectory)
+    }
+
+    fn read_dir(&self) -> Result<Vec<DirEntry>, FsError> {
+        Err(FsError::NotADirectory)
+    }
+
+    fn create(&self, _name: &str, _file_type: FileType) -> Result<Arc<dyn Inode>, FsError> {
+        Err(FsError::NotADirectory)
+    }
+
+    fn readlink(&self) -> Result<String, FsError> {
+        Ok(self.target.clone())
+    }
 }
 
 struct ProcVirtualFile {
@@ -372,13 +427,6 @@ impl ProcVirtualFile {
                     }
                     None => Vec::new(),
                 }
-            }
-            ProcFileKind::PidExe(pid) => {
-                let name = {
-                    let table = PROCESS_TABLE.lock();
-                    table.get(pid).map(|p| p.name.clone())
-                };
-                name.unwrap_or_default().into_bytes()
             }
         }
     }
